@@ -23,13 +23,9 @@ use ebo_rs::tutk::av::Media;
     about = "Phone-free, cloud-free Enabot EBO SE control"
 )]
 struct Cli {
-    /// TOML configuration file.
+    /// TOML configuration file. Defaults to `ebo.toml` in the current directory.
     #[arg(long, global = true, env = "EBO_CONFIG")]
     config: Option<PathBuf>,
-
-    /// .env file to read credentials from.
-    #[arg(long, global = true)]
-    env_file: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Cmd,
@@ -43,12 +39,16 @@ enum Cmd {
         /// announcement (put the robot in pairing mode).
         #[arg(long)]
         ip: Option<Ipv4Addr>,
-        /// Enabot numeric user id to include in the request.
+        /// Enabot numeric user id to include in the request. Required unless
+        /// `user_id` is set in the configuration file.
         #[arg(long)]
         user_id: Option<String>,
         /// Write the discovered credentials to this TOML file.
         #[arg(long)]
         save: Option<PathBuf>,
+        /// Overwrite the file named by `--save` if it already exists.
+        #[arg(long)]
+        force: bool,
         /// Seconds to wait for the UDP announcement.
         #[arg(long, default_value_t = 30)]
         wait: u64,
@@ -94,6 +94,34 @@ enum Direction {
     Stop,
 }
 
+impl Direction {
+    fn command(self, speed: f32, duration_ms: u64) -> Command {
+        let speed = speed.clamp(0.0, 1.0);
+        let (forward, turn) = match self {
+            Self::Forward => (speed, 0.0),
+            Self::Back => (-speed, 0.0),
+            Self::Left => (0.0, -speed),
+            Self::Right => (0.0, speed),
+            Self::Stop => return Command::Stop,
+        };
+        Command::Move {
+            forward,
+            turn,
+            duration_ms,
+        }
+    }
+}
+
+/// What to do once the robot is connected.
+enum Task {
+    Status,
+    Run(Command),
+    Stream {
+        audio_out: Option<PathBuf>,
+        quiet: bool,
+    },
+}
+
 /// Interactive commands accepted by `ebo stream` on stdin.
 #[derive(Debug, clap::Subcommand)]
 enum StreamCmd {
@@ -131,131 +159,104 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    match cli.command {
+    let config_path = cli.config.clone();
+    let config_path = config_path.as_deref();
+
+    // `discover` is the one command that runs without credentials, since it is
+    // how credentials are obtained.
+    let task = match cli.command {
         Cmd::Discover {
             ip,
             user_id,
             save,
+            force,
             wait,
         } => {
-            discover_cmd(
-                cli.config.as_deref(),
-                cli.env_file.as_deref(),
-                ip,
-                user_id,
-                save,
-                wait,
-            )
-            .await
+            let cfg = Config::load_partial(config_path)?;
+            return discover_cmd(cfg, ip, user_id, save, force, wait).await;
         }
-        Cmd::Status => status_cmd(cli.config.as_deref(), cli.env_file.as_deref()).await,
+        Cmd::Status => Task::Status,
         Cmd::Move {
             direction,
             speed,
             duration_ms,
-        } => {
-            move_cmd(
-                cli.config.as_deref(),
-                cli.env_file.as_deref(),
-                direction,
-                speed,
-                duration_ms,
-            )
-            .await
-        }
+        } => Task::Run(direction.command(speed, duration_ms)),
         Cmd::Action { name } => {
-            action_cmd(cli.config.as_deref(), cli.env_file.as_deref(), &name).await
+            let action = Action::parse(&name).with_context(|| format!("unknown action `{name}`"))?;
+            Task::Run(Command::Action(action))
         }
-        Cmd::Stream { audio_out, quiet } => {
-            stream_cmd(
-                cli.config.as_deref(),
-                cli.env_file.as_deref(),
-                audio_out,
-                quiet,
-            )
-            .await
-        }
+        Cmd::Stream { audio_out, quiet } => Task::Stream { audio_out, quiet },
         Cmd::RawMavlink { hex } => {
-            let bytes = hex::decode(hex.trim()).context("hex decode")?;
-            run_one_command(
-                cli.config.as_deref(),
-                cli.env_file.as_deref(),
-                Command::RawMavlink(bytes),
-            )
-            .await
+            Task::Run(Command::RawMavlink(
+                hex::decode(hex.trim()).context("hex decode")?,
+            ))
         }
+    };
+
+    let cfg = Config::load(config_path)?;
+    tracing::info!("connecting: {}", cfg.summary());
+    let (robot, commands) = Robot::connect(&cfg).await?;
+
+    match task {
+        Task::Status => status_cmd(robot).await,
+        Task::Run(cmd) => run_one_command(robot, commands, cmd).await,
+        Task::Stream { audio_out, quiet } => stream_cmd(robot, commands, audio_out, quiet).await,
     }
 }
 
 async fn discover_cmd(
-    config: Option<&std::path::Path>,
-    env_file: Option<&std::path::Path>,
+    cfg: Config,
     ip: Option<Ipv4Addr>,
     user_id: Option<String>,
     save: Option<PathBuf>,
+    force: bool,
     wait: u64,
 ) -> Result<()> {
-    let partial = Config::load_partial(config, env_file)?;
-    let ip = match ip.or(partial.robot_ip) {
+    let user_id = user_id
+        .or_else(|| cfg.user_id.clone())
+        .context("--user-id is required (or set `user_id` in the configuration file)")?;
+    let ip = match ip.or(cfg.robot_ip) {
         Some(ip) => ip,
         None => discover::wait_for_announcement(Duration::from_secs(wait)).await?,
     };
-    let user_id = user_id
-        .or(partial.user_id.clone())
-        .unwrap_or_else(|| "0".to_string());
-    let d = discover::query_uid(ip, &user_id).await?;
-    let identity = if d.token_id.is_empty() {
+
+    let found = discover::query_uid(ip, &user_id).await?;
+    let identity = if found.token_id.is_empty() {
         user_id.clone()
     } else {
-        d.token_id.clone()
+        found.token_id.clone()
     };
-    println!("robot    : {}", d.ip);
-    println!("uid      : {}", d.uid);
-    println!("token    : {} chars", d.token.len());
+    println!("robot    : {}", found.ip);
+    println!("uid      : {}", found.uid);
+    println!("token    : {} chars", found.token.len());
     println!(
         "token id : {}",
-        if d.token_id.is_empty() {
+        if found.token_id.is_empty() {
             "(none)"
         } else {
-            &d.token_id
+            &found.token_id
         }
     );
     println!("account  : {identity}");
-    println!("privilege: {}", d.privilege);
+    println!("privilege: {}", found.privilege);
 
     if let Some(path) = save {
+        // Keep every other setting the config file already had.
         let cfg = Config {
-            uid: d.uid,
-            token: d.token,
+            uid: found.uid,
+            token: found.token,
             identity,
-            auth_key: partial.auth_key,
-            psk_identity_prefix: partial.psk_identity_prefix,
-            robot_ip: Some(d.ip),
-            robot_port: partial.robot_port,
+            robot_ip: Some(found.ip),
             user_id: Some(user_id),
-            start_token: partial.start_token,
-            start_token_blob: partial.start_token_blob,
+            ..cfg
         };
-        cfg.save(&path)?;
+        cfg.save(&path, force)?;
         eprintln!("wrote {}", path.display());
     }
     Ok(())
 }
 
-async fn connect(
-    config: Option<&std::path::Path>,
-    env_file: Option<&std::path::Path>,
-) -> Result<(Robot, mpsc::Sender<Command>)> {
-    let cfg = Config::load(config, env_file)?;
-    tracing::info!("connecting: {}", cfg.summary());
-    Robot::connect(&cfg).await
-}
-
-async fn status_cmd(
-    config: Option<&std::path::Path>,
-    env_file: Option<&std::path::Path>,
-) -> Result<()> {
-    let (mut robot, _cmd) = connect(config, env_file).await?;
+async fn status_cmd(mut robot: Robot) -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -278,56 +279,12 @@ async fn status_cmd(
     }
 }
 
-async fn move_cmd(
-    config: Option<&std::path::Path>,
-    env_file: Option<&std::path::Path>,
-    direction: Direction,
-    speed: f32,
-    duration_ms: u64,
-) -> Result<()> {
-    let speed = speed.clamp(0.0, 1.0);
-    let cmd = match direction {
-        Direction::Forward => Command::Move {
-            forward: speed,
-            turn: 0.0,
-            duration_ms,
-        },
-        Direction::Back => Command::Move {
-            forward: -speed,
-            turn: 0.0,
-            duration_ms,
-        },
-        Direction::Left => Command::Move {
-            forward: 0.0,
-            turn: -speed,
-            duration_ms,
-        },
-        Direction::Right => Command::Move {
-            forward: 0.0,
-            turn: speed,
-            duration_ms,
-        },
-        Direction::Stop => Command::Stop,
-    };
-    run_one_command(config, env_file, cmd).await
-}
-
-async fn action_cmd(
-    config: Option<&std::path::Path>,
-    env_file: Option<&std::path::Path>,
-    name: &str,
-) -> Result<()> {
-    let action = Action::parse(name).with_context(|| format!("unknown action `{name}`"))?;
-    run_one_command(config, env_file, Command::Action(action)).await
-}
-
 async fn run_one_command(
-    config: Option<&std::path::Path>,
-    env_file: Option<&std::path::Path>,
+    mut robot: Robot,
+    commands: mpsc::Sender<Command>,
     cmd: Command,
 ) -> Result<()> {
-    let (mut robot, tx) = connect(config, env_file).await?;
-    tx.send(cmd).await.context("send command")?;
+    commands.send(cmd).await.context("send command")?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -344,15 +301,13 @@ async fn run_one_command(
 }
 
 async fn stream_cmd(
-    config: Option<&std::path::Path>,
-    env_file: Option<&std::path::Path>,
+    mut robot: Robot,
+    commands: mpsc::Sender<Command>,
     audio_out: Option<PathBuf>,
     quiet: bool,
 ) -> Result<()> {
-    let (mut robot, cmd_tx) = connect(config, env_file).await?;
-
     // stdin -> command channel
-    let stdin_tx = cmd_tx.clone();
+    let stdin_tx = commands.clone();
     tokio::spawn(async move {
         let mut lines = BufReader::new(tokio::io::stdin()).lines();
         while let Ok(Some(line)) = lines.next_line().await {
@@ -476,5 +431,27 @@ mod tests {
         ));
         assert!(parse_control_line("warp 9").is_err());
         assert!(parse_control_line("action not-an-action").is_err());
+    }
+
+    #[test]
+    fn direction_maps_to_motor_axes() {
+        assert!(matches!(
+            Direction::Forward.command(0.5, 100),
+            Command::Move { forward, turn, duration_ms }
+                if (forward - 0.5).abs() < f32::EPSILON && turn == 0.0 && duration_ms == 100
+        ));
+        assert!(matches!(
+            Direction::Back.command(0.5, 100),
+            Command::Move { forward, .. } if (forward + 0.5).abs() < f32::EPSILON
+        ));
+        assert!(matches!(
+            Direction::Left.command(0.5, 100),
+            Command::Move { turn, .. } if (turn + 0.5).abs() < f32::EPSILON
+        ));
+        assert!(matches!(
+            Direction::Right.command(0.5, 100),
+            Command::Move { turn, .. } if (turn - 0.5).abs() < f32::EPSILON
+        ));
+        assert!(matches!(Direction::Stop.command(1.0, 100), Command::Stop));
     }
 }

@@ -125,9 +125,9 @@ impl Robot {
         crate::tutk::dtls::send_client_hello_probe(&sender, &cfg.identity, prefix)
             .await
             .context("DTLS ClientHello probe")?;
-        let start_token = cfg.start_token_payload();
+        let start_token = cfg.start_token_payload()?;
         if start_token.is_none() {
-            tracing::info!("no 0x9930 blob found; connecting without it");
+            tracing::info!("no start_token configured; connecting without 0x9930");
         }
         let av = AvSession::start(
             sender.clone(),

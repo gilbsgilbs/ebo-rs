@@ -19,8 +19,8 @@ external SDK is required at runtime.
 ## Credentials and static strings
 
 The client needs a 20-character TUTK **UID**, an AV **token**, and an AV
-**identity/account**. Supply them in `ebo.toml` or as `EBO_*` environment
-variables.
+**identity/account**. Supply them in `ebo.toml`. `ebo discover` reads all three
+from the robot over the LAN, so no cloud account is involved.
 
 Some protocol values are static strings rather than per-device secrets:
 
@@ -42,25 +42,25 @@ No license key is used.
 
 ### Optional `0x9930` authorization
 
-Some firmware may require the `0x9930` authorization message. Supply either a
-ready-made 1016-byte blob or a JWT:
+Some firmware requires a `0x9930` authorization message carrying a cloud JWT:
 
 ```toml
-start_token_blob = "/path/to/ioctl9930.bin"  # used verbatim
-# or
 start_token = "eyJhbGciOiJIUzI1NiIs..."
 ```
 
-There is no automatic search for a blob; only the configured path is used.
-If the configured blob cannot be read or is not 1016 bytes, the client logs a
-warning and continues as if it were absent. The same applies to a malformed
-`start_token` JWT.
+The client wraps the token in the 1016-byte payload the robot expects and sends
+it to the robot only. A token that is malformed, missing its `u_id` claim,
+expired, or too long for the payload is a startup error, not a warning.
 
-When neither option provides a usable payload, the client logs
-`no 0x9930 blob found; connecting without it` and skips that message. On
-firmware that enforces `0x9930`, **video and audio may fail to start**;
-discovery, battery/status, and control still work. The firmware validated for
-this project streams video and audio with or without the blob.
+**This is a vendor credential and it expires.** It originates from the Enabot
+cloud via the ROLA app, and there is no local way to refresh it, so any setup
+that depends on it eventually stops working. Leaving `start_token` unset is the
+recommended configuration and the only one that keeps working offline
+indefinitely: the client logs `no start_token configured; connecting without
+0x9930` and skips the message. The firmware validated for this project streams
+video and audio either way. On firmware that enforces `0x9930`, **video and
+audio may fail to start** without it; discovery, battery/status, and control
+still work.
 
 ## Build
 
@@ -95,18 +95,11 @@ the features affected by each optional value. In short:
 | `auth_key` | Uses the built-in static string from the ROLA app; no feature is lost. A wrong override prevents discovery and session setup. |
 | `robot_ip` | Falls back to broadcast, ARP and subnet sweep; the high-port scan is unavailable, so the robot may not be found. |
 | `robot_port` | The client scans the robot's high UDP ports. A wrong value prevents connection. |
-| `start_token`, `start_token_blob` | The `0x9930` message is skipped. On firmware requiring it, video/audio may not start; status and control work. |
-| `user_id` | `ebo discover` may fail, and a JWT without a `u_id` claim cannot be wrapped. |
+| `start_token` | The `0x9930` message is skipped. Recommended; on firmware requiring that message, video/audio may not start while status and control work. |
+| `user_id` | `ebo discover` requires it, via this setting or `--user-id`. |
 | `psk_identity_prefix` | The DTLS path uses `AUTHTKN_`; the EBO SE plaintext-AV path does not use it. |
 
-### Option B: environment variables
-
-The same values can be provided as `EBO_UID`, `EBO_TOKEN`, `EBO_IDENTITY`,
-`EBO_AUTH_KEY`, `EBO_ROBOT_IP`, `EBO_ROBOT_PORT`, `EBO_START_TOKEN`,
-`EBO_START_TOKEN_BLOB`, and `EBO_USER_ID`. `--env-file PATH` loads a `.env`
-file.
-
-### Option C: local credential discovery
+### Option B: local credential discovery
 
 If the robot exposes its local provisioning service:
 
@@ -116,8 +109,10 @@ If the robot exposes its local provisioning service:
 ./target/release/ebo discover --ip 192.168.1.50 --user-id 350956 --save ebo.toml
 ```
 
-`--user-id` is your numeric Enabot account id (not a secret). The generated
-`ebo.toml` contains the UID, token and account, and is written with mode `0600`.
+`--user-id` is your numeric Enabot account id (not a secret); set `user_id` in
+the config file to avoid repeating it. The generated `ebo.toml` contains the
+UID, token and account, and is written with mode `0600`. `--save` refuses to
+overwrite an existing file unless `--force` is given.
 
 ## Usage
 
@@ -177,8 +172,7 @@ which writes `[codec:u8][flags:u8][len:u16 LE][payload]` records.
 ## Implementation choices
 
 Established crates are used everywhere they fit: `clap` for the CLI and the
-interactive `stream` command grammar, `dotenvy` for `.env` files, `serde`/`toml`
-for configuration, `tokio` for async I/O, `tracing` for diagnostics, and
+interactive `stream` command grammar, `serde`/`toml` for configuration, `tokio` for async I/O, `tracing` for diagnostics, and
 RustCrypto for AES-CFB, ChaCha20-Poly1305, SHA-256, HMAC and X25519. Randomness
 comes from `getrandom`.
 
@@ -222,9 +216,9 @@ Verified against a real EBO SE (the robot at `192.168.1.98` on this LAN):
 
 * automatic high-port discovery and session setup (the robot moved from UDP
   port 47340 to 39418 between boots; the scan found the new port);
-* plaintext AV login and the full `0x9930`/`0x32a`/`0x1ff`/`0x9936`/`0x300`
-  start sequence, both with a configured `0x9930` blob and without one (video,
-  audio, and battery status worked either way on this unit);
+* plaintext AV login and the full `0x32a`/`0x1ff`/`0x9936`/`0x300` start
+  sequence with no `start_token` configured, i.e. without the `0x9930` message
+  (video, audio and battery status all work without it on this unit);
 * 848x480 HEVC video, decoded cleanly with `ffmpeg` (350-500 frames per run,
   zero decoder errors); incomplete chunks are dropped and the client
   resynchronizes on the next keyframe;
@@ -255,8 +249,9 @@ and the DTLS AV path (this firmware uses plaintext AV). Run with
 * The robot must be reachable on the same subnet. Set `robot_ip` to enable the
   high-port scan; without it, only the classic discovery ports and subnet
   sweep are used.
-* Some firmware may require the optional `0x9930` blob; without it media may
-  not start while discovery, status, and control continue to work.
+* Some firmware may require the optional `0x9930` message; without a
+  `start_token` media may not start on such units, while discovery, status and
+  control continue to work.
 * Stop any other TUTK client first: the robot accepts one AV session at a time,
   and a second login can appear to hang.
 
