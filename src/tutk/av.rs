@@ -146,9 +146,9 @@ impl<'a> MediaChunk<'a> {
             return None;
         }
         let flags = payload[1];
-        // Bit 3 of the flag selects the short (8-byte) media header or the
-        // long (16-byte) one. Payload always starts 20 bytes into the media
-        // header.
+        // Bit 3 of the flags selects the media header's size: the short form
+        // puts the media header at +16, the long form at +24. Either way the
+        // frame data starts 20 bytes into the media header, so at +36 or +44.
         let base = if flags & 0x08 == 0 { 16 } else { 24 };
         let media = payload.get(base..)?;
         if media.len() < 20 {

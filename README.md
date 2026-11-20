@@ -33,10 +33,6 @@ Some protocol values are static strings rather than per-device secrets:
 * **TUTK datagram transform key** is a static string from the TUTK protocol. It
   is built in and always required for IOTC traffic.
 
-The `0x9930` AES key and datagram transform key have no configuration fields
-and are always available, so they cannot be missing. Omitting `auth_key` uses
-the built-in value; no feature is lost.
-
 No license key is used.
 
 ### Optional `0x9930` authorization
@@ -86,8 +82,9 @@ $EDITOR ebo.toml
 ```
 
 `ebo.toml` in the current directory is loaded automatically; `--config PATH`
-selects another file. See `ebo.toml.example` for the full field reference and
-the features affected by each optional value. In short:
+selects another file. It is the only source of settings, overridden only by the
+command-line flags that expose a value. `ebo.toml.example` is a commented
+template; every setting and what its absence costs:
 
 | Setting | Effect when missing or wrong |
 |---------|------------------------------|
@@ -168,9 +165,8 @@ instead of reconnecting for each command.
 The EBO chooses a high IOTC UDP port at boot and does not reliably answer the
 classic port 32761. When `robot_ip` is set, `ebo` retries discovery and scans
 the high UDP range for the current responder, so no manual wake or external
-service is needed. Set `robot_port` if you know the port or want to skip the
-scan; otherwise the first connection takes roughly 10-20 seconds while the scan
-and retries complete.
+service is needed. That scan took 7 seconds on the validated unit; set
+`robot_port` to skip it, at the cost of a stale value after the robot reboots.
 
 Pipe the raw stream to any HEVC-aware consumer:
 
@@ -181,11 +177,44 @@ ebo stream --quiet | ffmpeg -f hevc -i - -c copy -f rtsp rtsp://127.0.0.1:8554/e
 Audio (listen-only, G.711) is discarded unless `--audio-out FILE` is given,
 which writes `[codec:u8][flags:u8][len:u16 LE][payload]` records.
 
+## Using it as a library
+
+The `ebo` binary is a thin wrapper around the crate, which is the intended
+entry point for anything longer-lived, such as a home-automation bridge:
+
+```rust
+use ebo_rs::config::Config;
+use ebo_rs::robot::{Action, Command, Event, Robot};
+
+let cfg = Config::load(None)?;                      // reads ebo.toml
+let (mut robot, commands) = Robot::connect(&cfg).await?;
+commands.send(Command::Action(Action::EyesOn)).await?;
+loop {
+    match robot.next_event().await? {
+        Event::Media(media) => { /* H.265 / G.711 frames */ }
+        Event::Status(status) => { /* battery, and whatever is decoded next */ }
+        Event::Quit => break,
+        Event::CommandDone => {}
+    }
+}
+robot.shutdown().await?;
+```
+
+`Robot::next_event` is the whole event loop: it yields media and decoded
+status while servicing keepalives, stepping timed commands and retrying the
+stream start, and it never blocks on a timed move. `Action::ALL` and
+`Action::name` enumerate the actions without hardcoding strings.
+
+Hold one `Robot` for the lifetime of the integration rather than connecting per
+command, and call `shutdown` before dropping it: it stops the streams, zeroes
+the motors and releases the robot's session.
+
 ## Implementation choices
 
 Established crates are used everywhere they fit: `clap` for the CLI and the
-interactive `stream` command grammar, `serde`/`toml` for configuration, `tokio` for async I/O, `tracing` for diagnostics, and
-RustCrypto for AES-CFB and SHA-256. Randomness comes from `getrandom`.
+interactive `stream` command grammar, `serde`/`toml` for configuration, `tokio`
+for async I/O, `tracing` for diagnostics, and RustCrypto for AES-CFB and
+SHA-256. Randomness comes from `getrandom`.
 
 A few pieces are implemented here rather than pulled from a crate:
 
@@ -224,46 +253,59 @@ A few pieces are implemented here rather than pulled from a crate:
 
 ## Validation status
 
-Verified against a real EBO SE (the robot at `192.168.1.98` on this LAN):
+Every change in this repository was run against a real EBO SE before being
+committed: `cargo clippy --all-targets`, `cargo test`, then `ebo status`, a
+`ebo stream` session driving `move`/`action` commands over stdin with the
+output decoded by `ffmpeg`, and a one-shot `ebo move`.
+
+Verified on hardware:
 
 * automatic high-port discovery and session setup (the robot moved from UDP
-  port 47340 to 39418 between boots; the scan found the new port);
+  port 47340 to 39418 between boots; the scan found the new port, in 7
+  seconds);
 * plaintext AV login and the full `0x32a`/`0x1ff`/`0x9936`/`0x300` start
   sequence with no `start_token` configured, i.e. without the `0x9930` message
   (video, audio and battery status all work without it on this unit);
-* 848x480 HEVC video, decoded cleanly with `ffmpeg` (345 frames in a 16-second
-  run, zero decoder errors); incomplete chunks are dropped and the client
-  resynchronizes on the next keyframe;
+* 848x480 HEVC video, decoded cleanly with `ffmpeg` (360-423 frames in a
+  16-second run, zero decoder errors); incomplete chunks are dropped and the
+  client resynchronizes on the next keyframe;
 * G.711 audio output and interactive `move`/`action`/`stop` commands while
   streaming, with media continuing to flow during a timed move;
-* RDT battery/status and successful `stop` / `eyes-on` actions.
+* RDT battery/status and successful `stop` / `eyes-on` actions;
+* session release on exit, and the robot's behaviour when it is not honoured:
+  see the note on repeated reconnections under *Usage*.
 
 Verified locally, without a robot:
 
 * IOTC obfuscation against vectors from the public go2rtc implementation
   (`tests` in `transcode.rs`);
-* IOTC discovery/session/data framing against a mock robot (`tests/iotc_mock.rs`);
+* IOTC discovery/session/data framing, and the RDT hello/data/ack exchange,
+  against a mock robot (`tests/iotc_mock.rs`, `tests/rdt_mock.rs`);
 * `MAVLink` motor/parameter/command frames against known reference frames;
-* AV short/long chunk-header parsing and frame-info validation;
-* the `0x9930` wrapper against a known payload layout.
+* AV short/long chunk-header parsing, frame-info validation, multi-chunk
+  reassembly, and the keyframe resynchronization after a sequence gap;
+* the `0x9930` wrapper against a known payload layout, including its length
+  boundary and expiry check.
 
-Not yet exercised on hardware: credential discovery over UDP 9989/TCP 9990.
+**Not exercised on hardware: credential discovery over UDP 9989/TCP 9990.** The
+robot refuses TCP 9990 while it is linked to an account, so this path can only
+be tested against an unlinked robot in pairing mode. It fails fast and says so.
+
 Run with `RUST_LOG=debug` (or `RUST_LOG=trace` for packet-level logs).
 
 ## Limitations
 
 * **LAN only.** No TUTK master server, relay, NAT traversal, cloud account or
   remote access.
-* One client session at a time.
+* One AV session at a time. Stop any other TUTK client first, or a login can
+  appear to hang; repeated quick reconnections cost video until the robot frees
+  its encoder. See *Usage*.
 * The robot must be reachable on the same subnet. Set `robot_ip` to enable the
   high-port scan; without it, only the classic discovery ports and subnet
   sweep are used.
 * Some firmware may require the optional `0x9930` message; without a
   `start_token` media may not start on such units, while discovery, status and
   control continue to work.
-* Stop any other TUTK client first: the robot accepts one AV session at a time,
-  and a second login can appear to hang.
-
 ## Legal
 
 This is an independent interoperability project, not affiliated with or

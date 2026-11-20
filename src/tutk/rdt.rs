@@ -2,13 +2,17 @@
 //!
 //! The ROLA app writes `MAVLink` control frames through `RDT_Write` on `IOTC`
 //! channel 1. RDT is a small reliable layer over IOTC session channel data;
-//! this implementation covers the packet types the EBO uses:
+//! this implementation covers the packet types the EBO uses, each a 20-byte
+//! header optionally followed by a payload:
 //!
-//! * client data: type `0x10`, 20-byte header + `MAVLink` payload;
-//! * server data: type `0x03`, acknowledged with type `0x43`;
-//! * control/handshake packets are acknowledged with the type mapping used by
-//!   the TUTK protocol (`0x01→0x41`, `0x02→0x42`, `0x03→0x43`, `0x10→0x50`,
-//!   `0x20→0x60`).
+//! * `0x01` heartbeat/connection, which the robot acknowledges and which this
+//!   client answers with `0x41`;
+//! * `0x02` server data, acknowledged with `0x46`;
+//! * `0x46` client data, carrying a `MAVLink` frame.
+//!
+//! Client data and the acknowledgement of server data therefore share type
+//! `0x46` and differ only in whether a payload follows, which is how the robot
+//! and the mock in `tests/rdt_mock.rs` tell them apart.
 //!
 //! `IOTC_Session_Channel_ON` only flips a local flag, so opening the
 //! channel is just a matter of using IOTC channel 1.

@@ -76,7 +76,12 @@ pub async fn query_uid(ip: Ipv4Addr, user_id: &str) -> Result<Discovered> {
     let mut stream = timeout(Duration::from_secs(5), TcpStream::connect(addr))
         .await
         .with_context(|| format!("TCP {PROVISION_PORT} connect timeout"))?
-        .with_context(|| format!("connect to robot at {addr}"))?;
+        .with_context(|| {
+            format!(
+                "connect to robot at {addr}: the provisioning service only listens while \
+                 the robot is unlinked, so put it in pairing mode first"
+            )
+        })?;
 
     let request = mavlink::uid_request_frame(user_id);
     stream.write_all(&request).await?;
