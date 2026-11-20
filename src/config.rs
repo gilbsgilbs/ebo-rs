@@ -33,10 +33,6 @@ pub struct Config {
     /// the built-in value. A wrong value prevents discovery/session setup.
     #[serde(default = "default_auth_key")]
     pub auth_key: String,
-    /// DTLS PSK identity prefix. Defaults to `AUTHTKN_`; some newer TUTK
-    /// peer-DTLS modes use `AUTHTKN2`.
-    #[serde(default)]
-    pub psk_identity_prefix: Option<String>,
     /// Robot LAN address. Required for the high-port scan; without it, only
     /// the classic discovery ports and a subnet sweep are tried.
     #[serde(default)]
@@ -68,7 +64,6 @@ impl Default for Config {
             token: String::new(),
             identity: String::new(),
             auth_key: default_auth_key(),
-            psk_identity_prefix: None,
             robot_ip: None,
             robot_port: None,
             user_id: None,

@@ -98,7 +98,7 @@ async fn discovery_session_and_data_roundtrip() {
     .await
     .expect("mock discovery/session");
     let (sender, mut main_rx, _rdt_rx) = iotc.split();
-    sender.send_data(0, b"ping").await.expect("send data");
+    sender.send_dtls(0, b"ping").await.expect("send data");
 
     let pong = tokio::time::timeout(Duration::from_secs(3), main_rx.recv())
         .await

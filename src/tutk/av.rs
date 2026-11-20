@@ -56,6 +56,59 @@ pub fn audio_codec_name(codec: u8) -> &'static str {
     }
 }
 
+/// The TUTK client's first DTLS handshake message, with the 32-byte random left
+/// zeroed. The EBO's AV server switches into its plaintext AV login mode once it
+/// sees a `ClientHello` on IOTC channel 0, and then answers with a debug string
+/// rather than a DTLS handshake: this firmware never completes a DTLS session,
+/// so the probe is all that is needed.
+///
+/// ```text
+///  0..12  handshake header: ClientHello (1), length 0x3f, message_seq 0,
+///         fragment offset 0, fragment length 0x3f
+/// 12..14  client version: DTLS 1.2 (fe fd)
+/// 14..46  client random
+///    46   session id length: 0
+///    47   cookie length: 0
+/// 48..52  cipher suites: 2 bytes, TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256
+///    52   compression methods length: 1
+///    53   null compression
+/// 54..56  extensions length: 0x13
+/// 56..75  supported_groups = x25519, ec_point_formats = uncompressed,
+///         renegotiation_info = empty
+/// ```
+///
+/// There is deliberately no DTLS record header around it: this is the message
+/// exactly as the client has always put it on the wire, and what the firmware
+/// reacts to.
+const CLIENT_HELLO_PROBE: [u8; 75] = [
+    0x01, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3f, // handshake header
+    0xfe, 0xfd, // DTLS 1.2
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // client random
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, //
+    0x00, // no session id
+    0x00, // no cookie
+    0x00, 0x02, 0xcc, 0xac, // one cipher suite: 0xccac
+    0x01, 0x00, // one compression method: null
+    0x00, 0x13, // 19 bytes of extensions
+    0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d, // supported_groups: x25519
+    0x00, 0x0b, 0x00, 0x02, 0x01, 0x00, // ec_point_formats: uncompressed
+    0xff, 0x01, 0x00, 0x01, 0x00, // renegotiation_info: empty
+];
+
+/// Where the client random sits inside [`CLIENT_HELLO_PROBE`].
+const CLIENT_HELLO_RANDOM: std::ops::Range<usize> = 14..46;
+
+/// Send the `DTLS` `ClientHello` probe that puts the robot's `AV` server into
+/// plaintext login mode. Nothing waits for a reply; see [`CLIENT_HELLO_PROBE`].
+///
+/// # Errors
+/// Returns an error if the IOTC datagram cannot be sent.
+pub async fn send_client_hello_probe(sender: &IotcSender) -> Result<()> {
+    let mut probe = CLIENT_HELLO_PROBE;
+    crate::random::fill(&mut probe[CLIENT_HELLO_RANDOM]);
+    sender.send_dtls(0, &probe).await
+}
+
 const CHANNEL_AUDIO: u8 = 0x03;
 const CHANNEL_VIDEO: u8 = 0x05;
 
@@ -530,6 +583,33 @@ fn is_audio_codec(codec: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_hello_probe_layout() {
+        let mut a = CLIENT_HELLO_PROBE;
+        crate::random::fill(&mut a[CLIENT_HELLO_RANDOM]);
+        let mut b = CLIENT_HELLO_PROBE;
+        crate::random::fill(&mut b[CLIENT_HELLO_RANDOM]);
+
+        // Byte-for-byte the message the client has always sent, except for the
+        // random: handshake header, DTLS 1.2, cipher 0xccac, 19 bytes of
+        // extensions, and no record header (byte 0 is ClientHello, not 0x16).
+        assert_eq!(a.len(), 75);
+        assert_eq!(&a[..14], &[
+            0x01, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3f, 0xfe, 0xfd,
+        ]);
+        assert_eq!(
+            hex::encode(&a[46..]),
+            "00000002ccac01000013000a00040002001d000b00020100ff01000100"
+        );
+        assert_eq!(&a[..14], &b[..14]);
+        assert_eq!(&a[46..], &b[46..]);
+        assert_ne!(
+            a[CLIENT_HELLO_RANDOM], b[CLIENT_HELLO_RANDOM],
+            "each probe must carry a fresh random"
+        );
+        assert_ne!(a[CLIENT_HELLO_RANDOM], [0u8; 32]);
+    }
 
     #[test]
     fn iocontrol_layout() {

@@ -13,15 +13,12 @@ path = "src/main.rs"
 [dependencies]
 aes = "0.9"
 anyhow = "1"
-async-trait = "0.1"
 base64 = "0.23"
 cfb-mode = "0.9"
-chacha20poly1305 = "0.11"
 clap = { version = "4.6", features = ["derive", "env"] }
 getrandom = "0.4"
 hex = "0.4"
 if-addrs = "0.15"
-hmac = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -29,7 +26,6 @@ tokio = { version = "1.54", features = ["macros", "net", "rt-multi-thread", "sig
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-x25519-dalek = { version = "3", features = ["static_secrets"] }
 
 
 [profile.release]

@@ -121,8 +121,7 @@ impl Robot {
         tracing::info!("robot media address: {}", iotc.remote_addr());
         let (sender, main_rx, rdt_rx) = iotc.split();
 
-        let prefix = cfg.psk_identity_prefix.as_deref().unwrap_or("AUTHTKN_");
-        crate::tutk::dtls::send_client_hello_probe(&sender, &cfg.identity, prefix)
+        crate::tutk::av::send_client_hello_probe(&sender)
             .await
             .context("DTLS ClientHello probe")?;
         let start_token = cfg.start_token_payload()?;

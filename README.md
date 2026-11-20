@@ -9,7 +9,6 @@ external SDK is required at runtime.
 | Layer | What it does |
 |-------|--------------|
 | `tutk::iotc` | LAN discovery (`0x0601`/`0x0401`), session setup, datagram transform, data/keepalive framing; broadcast, ARP, `/24` unicast sweep, and high-port scan |
-| `tutk::dtls` | DTLS 1.2 ECDHE-PSK client (`TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256`, 0xCCAC); not used for AV by the EBO SE firmware |
 | `tutk::av` | Plaintext AV login, `IOCtrl` commands, stream-start sequence, H.265 + G.711 frame reassembly, AV acknowledgements |
 | `tutk::rdt` | RDT packet layer used for `MAVLink` control/status |
 | `ebo::mavlink` | Motor, parameter, dock and battery messages |
@@ -97,7 +96,6 @@ the features affected by each optional value. In short:
 | `robot_port` | The client scans the robot's high UDP ports. A wrong value prevents connection. |
 | `start_token` | The `0x9930` message is skipped. Recommended; on firmware requiring that message, video/audio may not start while status and control work. |
 | `user_id` | `ebo discover` requires it, via this setting or `--user-id`. |
-| `psk_identity_prefix` | The DTLS path uses `AUTHTKN_`; the EBO SE plaintext-AV path does not use it. |
 
 ### Option B: local credential discovery
 
@@ -173,15 +171,10 @@ which writes `[codec:u8][flags:u8][len:u16 LE][payload]` records.
 
 Established crates are used everywhere they fit: `clap` for the CLI and the
 interactive `stream` command grammar, `serde`/`toml` for configuration, `tokio` for async I/O, `tracing` for diagnostics, and
-RustCrypto for AES-CFB, ChaCha20-Poly1305, SHA-256, HMAC and X25519. Randomness
-comes from `getrandom`.
+RustCrypto for AES-CFB and SHA-256. Randomness comes from `getrandom`.
 
 A few pieces are implemented here rather than pulled from a crate:
 
-* **DTLS.** No maintained Rust DTLS crate supports the ECDHE-PSK-ChaCha20-Poly1305
-  handshake over TUTK's IOTC transport. The implementation is checked against
-  OpenSSL's independent DTLS 1.2 server (`tests/dtls_openssl.rs`), but the EBO
-  SE firmware sends AV in plaintext after a DTLS `ClientHello` probe.
 * **TUTK IOTC/AV/RDT.** These are closed protocols with no Rust implementation;
   the public go2rtc client is a protocol reference.
 * **The EBO `MAVLink` dialect.** It is a private dialect (messages 16/17, 200,
@@ -199,7 +192,9 @@ A few pieces are implemented here rather than pulled from a crate:
   obfuscation, not encryption). Broadcast is often filtered, so the client also
   tries ARP, a unicast sweep of the local `/24`, and a high-port scan when
   `robot_ip` is set.
-* **AV**: a DTLS `ClientHello` probe, then a 570/572-byte plaintext login whose
+* **AV**: a DTLS `ClientHello` probe (a fixed 75-byte message with a fresh
+  random; the firmware answers with a debug string rather than a handshake, so
+  no DTLS session is ever established), then a 570/572-byte plaintext login whose
   token field is `SHA-256(token)` at offset 281. An `IOCtrl` sequence of
   `0x9930`/`0x32a`/`0x1ff`/`0x9936`/`0x300` starts the stream. Media chunks use
   a short or long header selected by flag bit 3 and carry a 16-bit sequence
@@ -231,15 +226,12 @@ Verified locally, without a robot:
 * IOTC obfuscation against vectors from the public go2rtc implementation
   (`tests` in `transcode.rs`);
 * IOTC discovery/session/data framing against a mock robot (`tests/iotc_mock.rs`);
-* DTLS 1.2 ECDHE-PSK handshake and application-data records in both directions
-  against OpenSSL's `s_server` (`tests/dtls_openssl.rs`);
 * `MAVLink` motor/parameter/command frames against known reference frames;
 * AV short/long chunk-header parsing and frame-info validation;
 * the `0x9930` wrapper against a known payload layout.
 
-Not yet exercised on hardware: credential discovery over UDP 9989/TCP 9990,
-and the DTLS AV path (this firmware uses plaintext AV). Run with
-`RUST_LOG=debug` (or `RUST_LOG=trace` for packet-level logs).
+Not yet exercised on hardware: credential discovery over UDP 9989/TCP 9990.
+Run with `RUST_LOG=debug` (or `RUST_LOG=trace` for packet-level logs).
 
 ## Limitations
 

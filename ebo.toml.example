@@ -29,9 +29,6 @@ auth_key = "3C7VTIGz"
 # Optional. Enabot numeric user id, used only by `ebo discover`.
 # user_id = "350956"
 
-# Optional. DTLS PSK identity prefix. Defaults to AUTHTKN_; the EBO SE
-# plaintext-AV path does not use it.
-# psk_identity_prefix = "AUTHTKN_"
 
 # Optional. Cloud JWT for the 0x9930 authorization message, needed only on
 # firmware that refuses to stream without it. The client wraps it locally with a

@@ -136,14 +136,13 @@ impl Iotc {
 }
 
 impl IotcSender {
-    /// Send an IOTC data packet on `channel` (0 = AV/DTLS, 1 = RDT).
-    ///
-    /// This sets the DTLS flag (`b[15] = 1`). Use [`IotcSender::send_plain`]
-    /// for the EBO's plaintext AV data.
+    /// Send an IOTC data packet with the DTLS flag set (`b[15] = 1`), used for
+    /// the `ClientHello` probe. The EBO's own AV and RDT data is plaintext;
+    /// use [`IotcSender::send_plain`] for that.
     ///
     /// # Errors
     /// Returns an error if the UDP datagram cannot be sent.
-    pub async fn send_data(&self, channel: u8, payload: &[u8]) -> Result<()> {
+    pub async fn send_dtls(&self, channel: u8, payload: &[u8]) -> Result<()> {
         self.send_data_flag(channel, payload, 1).await
     }
 
