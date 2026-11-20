@@ -1,5 +1,3 @@
-#![warn(clippy::pedantic)]
-
 //! A standalone Enabot EBO SE controller.
 //!
 //! The crate implements the LAN subset of TUTK/Kalay (IOTC discovery, DTLS-PSK,

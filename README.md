@@ -68,11 +68,12 @@ cargo build --release
 # binary: target/release/ebo
 ```
 
-Rust 1.85 or newer (edition 2024). No system libraries are required.
+Rust 1.88 or newer (edition 2024; the code uses let chains). No system
+libraries are required.
 
 ```bash
 cargo test
-cargo clippy --all-targets   # pedantic-clean; no crate-wide lint exemptions
+cargo clippy --all-targets   # clean; clippy::pedantic is warned via [lints]
 ```
 
 ## Configure
@@ -123,7 +124,7 @@ ebo move forward --speed 0.5 --duration-ms 600
 ebo move left
 ebo move stop
 
-# Actions
+# Actions (ebo action --help lists them all)
 ebo action dock
 ebo action undock
 ebo action eyes-on
@@ -141,11 +142,15 @@ ebo stream > /tmp/ebo.h265
 `ebo stream` accepts these stdin commands while running:
 
 ```
-move <forward> <turn> [milliseconds]
+move <forward> <turn> [milliseconds]   # both axes in -1..=1, negatives allowed
 action <name>
 stop
 quit
 ```
+
+Out-of-range speeds and unknown action names are rejected with the list of
+valid values rather than silently clamped or ignored. `ebo status` exits
+non-zero if the robot connects but reports no status.
 
 Only one client can use the robot at a time, and the robot keeps a session for a
 while after a client disappears. Stop any other TUTK client before running

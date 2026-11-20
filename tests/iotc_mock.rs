@@ -1,5 +1,3 @@
-#![warn(clippy::pedantic)]
-
 //! Frame-level test of the IOTC discovery/session/data path against a tiny
 //! mock robot. This does not replace testing against real hardware, but it
 //! catches framing and obfuscation regressions.
@@ -7,7 +5,7 @@
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
-use ebo_rs::tutk::iotc::{Iotc, LAN_PORT};
+use ebo_rs::tutk::iotc::Iotc;
 use ebo_rs::tutk::transcode::{reverse_transcode_blob, transcode_blob};
 use tokio::net::UdpSocket;
 
@@ -55,12 +53,11 @@ fn data_rx(channel: u8, payload: &[u8]) -> Vec<u8> {
 
 #[tokio::test]
 async fn discovery_session_and_data_roundtrip() {
-    // The production discovery port is fixed by the protocol. Skip if another
-    // test/process is using it.
-    let Ok(server) = UdpSocket::bind(("127.0.0.1", LAN_PORT)).await else {
-        eprintln!("skipping: UDP {LAN_PORT} is already in use");
-        return;
-    };
+    // An ephemeral port, passed to the client as `robot_port`: binding the
+    // protocol's fixed port would make this test skip itself whenever anything
+    // else holds it, including the sibling mock test running in parallel.
+    let server = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind mock robot");
+    let port = server.local_addr().expect("mock robot address").port();
 
     let server_task = tokio::spawn(async move {
         let mut buf = [0u8; 2048];
@@ -93,7 +90,7 @@ async fn discovery_session_and_data_roundtrip() {
         "0123456789ABCDEFGHIJ",
         "ABC12345",
         Some(Ipv4Addr::LOCALHOST),
-        None,
+        Some(port),
     )
     .await
     .expect("mock discovery/session");

@@ -70,25 +70,49 @@ pub enum Action {
 }
 
 impl Action {
+    /// Every action, in the order the CLI lists them.
+    pub const ALL: [Self; 14] = [
+        Self::Dock,
+        Self::Undock,
+        Self::EyesOn,
+        Self::EyesOff,
+        Self::NightOn,
+        Self::NightOff,
+        Self::AvoidOn,
+        Self::AvoidOff,
+        Self::FallOn,
+        Self::FallOff,
+        Self::PatrolOn,
+        Self::PatrolOff,
+        Self::Sleep,
+        Self::Wake,
+    ];
+
+    /// The action's canonical name, as accepted on the command line.
     #[must_use]
-    pub fn parse(name: &str) -> Option<Self> {
-        Some(match name {
-            "dock" => Self::Dock,
-            "undock" => Self::Undock,
-            "eyes-on" | "eyes_on" => Self::EyesOn,
-            "eyes-off" | "eyes_off" => Self::EyesOff,
-            "night-on" | "night_on" => Self::NightOn,
-            "night-off" | "night_off" => Self::NightOff,
-            "avoid-on" | "avoid_on" => Self::AvoidOn,
-            "avoid-off" | "avoid_off" => Self::AvoidOff,
-            "fall-on" | "fall_on" => Self::FallOn,
-            "fall-off" | "fall_off" => Self::FallOff,
-            "patrol-on" | "patrol_on" => Self::PatrolOn,
-            "patrol-off" | "patrol_off" => Self::PatrolOff,
-            "sleep" => Self::Sleep,
-            "wake" => Self::Wake,
-            _ => return None,
-        })
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Dock => "dock",
+            Self::Undock => "undock",
+            Self::EyesOn => "eyes-on",
+            Self::EyesOff => "eyes-off",
+            Self::NightOn => "night-on",
+            Self::NightOff => "night-off",
+            Self::AvoidOn => "avoid-on",
+            Self::AvoidOff => "avoid-off",
+            Self::FallOn => "fall-on",
+            Self::FallOff => "fall-off",
+            Self::PatrolOn => "patrol-on",
+            Self::PatrolOff => "patrol-off",
+            Self::Sleep => "sleep",
+            Self::Wake => "wake",
+        }
+    }
+
+    /// Every action's name, for building a CLI parser or listing the choices.
+    #[must_use]
+    pub fn names() -> [&'static str; 14] {
+        Self::ALL.map(Self::name)
     }
 
     fn param(self) -> Option<(&'static str, &'static str, f32)> {
@@ -107,6 +131,40 @@ impl Action {
             Self::Wake => ("power", "sleep", 0.0),
             Self::Dock | Self::Undock => return None,
         })
+    }
+}
+
+impl std::fmt::Display for Action {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// A name that matches no action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownAction(String);
+
+impl std::fmt::Display for UnknownAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "unknown action `{}`; expected one of: {}",
+            self.0,
+            Action::names().join(", ")
+        )
+    }
+}
+
+impl std::error::Error for UnknownAction {}
+
+impl std::str::FromStr for Action {
+    type Err = UnknownAction;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|action| action.name() == name)
+            .ok_or_else(|| UnknownAction(name.to_string()))
     }
 }
 
@@ -368,4 +426,40 @@ fn decode_status(payload: &[u8]) -> Option<Event> {
         );
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_action_has_a_unique_name_that_parses_back() {
+        let mut names = Action::names().to_vec();
+        names.sort_unstable();
+        let unique = names.len();
+        names.dedup();
+        assert_eq!(names.len(), unique, "action names must be unique");
+
+        for action in Action::ALL {
+            assert_eq!(action.name().parse::<Action>().unwrap(), action);
+            assert_eq!(action.to_string(), action.name());
+        }
+    }
+
+    #[test]
+    fn unknown_action_lists_the_valid_ones() {
+        let err = "fly".parse::<Action>().unwrap_err().to_string();
+        assert!(err.contains("unknown action `fly`"), "{err}");
+        assert!(err.contains("eyes-on"), "{err}");
+    }
+
+    /// Dock and undock are driven as timed sequences, so they have no
+    /// parameter; everything else must map to one.
+    #[test]
+    fn only_dock_and_undock_lack_a_parameter() {
+        for action in Action::ALL {
+            let expected = matches!(action, Action::Dock | Action::Undock);
+            assert_eq!(action.param().is_none(), expected, "{action}");
+        }
+    }
 }

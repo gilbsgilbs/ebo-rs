@@ -1,12 +1,11 @@
-#![warn(clippy::pedantic)]
-
 //! `ebo` — a standalone Enabot EBO SE controller.
 
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
+use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand, ValueEnum};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -61,15 +60,18 @@ enum Cmd {
     /// Drive the robot for a short pulse.
     Move {
         direction: Direction,
-        /// Speed in [0, 1].
-        #[arg(long, default_value_t = 1.0)]
+        /// Speed, from 0 to 1.
+        #[arg(long, default_value_t = 1.0, value_parser = speed_parser)]
         speed: f32,
         #[arg(long, default_value_t = 400)]
         duration_ms: u64,
     },
 
-    /// Execute a named action (dock, undock, eyes-on, night-off, ...).
-    Action { name: String },
+    /// Execute a named action.
+    Action {
+        #[arg(value_parser = action_parser())]
+        action: Action,
+    },
 
     /// Stream raw H.265 video (Annex-B) to stdout and accept commands on stdin.
     Stream {
@@ -86,6 +88,34 @@ enum Cmd {
     RawMavlink { hex: String },
 }
 
+/// Accept only the actions that exist, and list them in `--help`.
+fn action_parser() -> impl TypedValueParser<Value = Action> {
+    clap::builder::PossibleValuesParser::new(Action::names())
+        .try_map(|name| name.parse::<Action>())
+}
+
+/// Parse a speed in `0.0..=1.0`. Out-of-range values are rejected rather than
+/// silently clamped, so `--speed 5` says so instead of meaning `1`.
+fn speed_parser(value: &str) -> std::result::Result<f32, String> {
+    parse_in_range(value, 0.0, 1.0)
+}
+
+/// Parse a motor axis in `-1.0..=1.0`.
+fn axis_parser(value: &str) -> std::result::Result<f32, String> {
+    parse_in_range(value, -1.0, 1.0)
+}
+
+fn parse_in_range(value: &str, min: f32, max: f32) -> std::result::Result<f32, String> {
+    let parsed: f32 = value
+        .parse()
+        .map_err(|_| format!("`{value}` is not a number"))?;
+    if (min..=max).contains(&parsed) {
+        Ok(parsed)
+    } else {
+        Err(format!("`{value}` is not in {min}..={max}"))
+    }
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Direction {
     Forward,
@@ -97,7 +127,6 @@ enum Direction {
 
 impl Direction {
     fn command(self, speed: f32, duration_ms: u64) -> Command {
-        let speed = speed.clamp(0.0, 1.0);
         let (forward, turn) = match self {
             Self::Forward => (speed, 0.0),
             Self::Back => (-speed, 0.0),
@@ -127,15 +156,23 @@ enum Task {
 #[derive(Debug, clap::Subcommand)]
 enum StreamCmd {
     /// Drive with a forward/turn pair for a short pulse.
+    ///
+    /// `allow_negative_numbers` is required or clap reads `-0.5` as a flag,
+    /// which made reversing and turning left impossible here.
+    #[command(allow_negative_numbers = true)]
     Move {
+        #[arg(value_parser = axis_parser)]
         forward: f32,
-        #[arg(default_value_t = 0.0)]
+        #[arg(default_value_t = 0.0, value_parser = axis_parser)]
         turn: f32,
         #[arg(default_value_t = 300)]
         duration_ms: u64,
     },
     /// Execute a named action.
-    Action { name: String },
+    Action {
+        #[arg(value_parser = action_parser())]
+        action: Action,
+    },
     /// Stop immediately.
     Stop,
     /// End the stream.
@@ -182,10 +219,7 @@ async fn main() -> Result<()> {
             speed,
             duration_ms,
         } => Task::Run(direction.command(speed, duration_ms)),
-        Cmd::Action { name } => {
-            let action = Action::parse(&name).with_context(|| format!("unknown action `{name}`"))?;
-            Task::Run(Command::Action(action))
-        }
+        Cmd::Action { action } => Task::Run(Command::Action(action)),
         Cmd::Stream { audio_out, quiet } => Task::Stream { audio_out, quiet },
         Cmd::RawMavlink { hex } => {
             Task::Run(Command::RawMavlink(
@@ -268,27 +302,38 @@ async fn discover_cmd(
     Ok(())
 }
 
+/// How long to wait for a status report or a command acknowledgement.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Pump the event loop until `want` accepts an event, or the timeout expires.
+async fn wait_for<T>(
+    robot: &mut Robot,
+    timeout: Duration,
+    mut want: impl FnMut(&Event) -> Option<T>,
+) -> Result<T> {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let event = robot.next_event().await?;
+            if let Some(value) = want(&event) {
+                return Ok(value);
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out after {timeout:?}"))?
+}
+
 async fn status_cmd(robot: &mut Robot) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if left.is_zero() {
-            println!("connected (no battery report within 10s)");
-            return Ok(());
-        }
-        match tokio::time::timeout(left, robot.next_event()).await {
-            Ok(Ok(Event::Status(Status::Battery(b)))) => {
-                println!("battery: {}% charge={}", b.percent, b.charge);
-                return Ok(());
-            }
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                println!("connected (no battery report within 10s)");
-                return Ok(());
-            }
-        }
-    }
+    // `status` exists to report the status, so having none is a failure, not a
+    // success with a consoling message.
+    let battery = wait_for(robot, REPLY_TIMEOUT, |event| match event {
+        Event::Status(Status::Battery(battery)) => Some(*battery),
+        _ => None,
+    })
+    .await
+    .context("connected, but the robot sent no battery report")?;
+    println!("battery: {}% charge={}", battery.percent, battery.charge);
+    Ok(())
 }
 
 async fn run_one_command(
@@ -297,19 +342,11 @@ async fn run_one_command(
     cmd: Command,
 ) -> Result<()> {
     commands.send(cmd).await.context("send command")?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if left.is_zero() {
-            bail!("command was not acknowledged in time");
-        }
-        match tokio::time::timeout(left, robot.next_event()).await {
-            Ok(Ok(Event::CommandDone | Event::Quit)) => return Ok(()),
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => return Err(e),
-            Err(_) => bail!("command was not acknowledged in time"),
-        }
-    }
+    wait_for(robot, REPLY_TIMEOUT, |event| {
+        matches!(event, Event::CommandDone | Event::Quit).then_some(())
+    })
+    .await
+    .context("command was not acknowledged")
 }
 
 async fn stream_cmd(
@@ -322,19 +359,28 @@ async fn stream_cmd(
     let stdin_tx = commands.clone();
     tokio::spawn(async move {
         let mut lines = BufReader::new(tokio::io::stdin()).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            match parse_control_line(&line) {
-                Ok(Command::Quit) => {
-                    let _ = stdin_tx.send(Command::Quit).await;
+        loop {
+            let line = match lines.next_line().await {
+                Ok(Some(line)) => line,
+                Ok(None) => break, // stdin closed
+                Err(error) => {
+                    tracing::warn!(%error, "stdin read failed; no more commands will be read");
                     break;
                 }
-                Ok(cmd) => {
-                    let _ = stdin_tx.send(cmd).await;
-                }
+            };
+            let cmd = match parse_control_line(&line) {
+                Ok(cmd) => cmd,
                 Err(err) => {
                     eprintln!("{err}");
                     eprintln!("commands: move <forward> <turn> [ms] | action <name> | stop | quit");
+                    continue;
                 }
+            };
+            let last = matches!(cmd, Command::Quit);
+            // A closed channel means the event loop is gone, so further
+            // commands would vanish without a word.
+            if stdin_tx.send(cmd).await.is_err() || last {
+                break;
             }
         }
     });
@@ -395,19 +441,11 @@ fn parse_control_line(line: &str) -> std::result::Result<Command, clap::Error> {
             turn,
             duration_ms,
         } => Command::Move {
-            forward: forward.clamp(-1.0, 1.0),
-            turn: turn.clamp(-1.0, 1.0),
+            forward,
+            turn,
             duration_ms,
         },
-        StreamCmd::Action { name } => {
-            let action = Action::parse(&name).ok_or_else(|| {
-                clap::Error::raw(
-                    clap::error::ErrorKind::InvalidValue,
-                    format!("unknown action `{name}`"),
-                )
-            })?;
-            Command::Action(action)
-        }
+        StreamCmd::Action { action } => Command::Action(action),
     })
 }
 
@@ -443,6 +481,33 @@ mod tests {
         ));
         assert!(parse_control_line("warp 9").is_err());
         assert!(parse_control_line("action not-an-action").is_err());
+    }
+
+    /// Out-of-range input is rejected, not quietly clamped to the limit.
+    #[test]
+    fn out_of_range_axes_are_rejected() {
+        assert!(parse_control_line("move 2").is_err());
+        assert!(parse_control_line("move 0.5 -3").is_err());
+        assert!(parse_control_line("move nonsense").is_err());
+        assert!(parse_control_line("move 1 -1").is_ok());
+        assert!(matches!(
+            parse_control_line("move -0.5 -0.25 200").expect("negative move"),
+            Command::Move { forward, turn, duration_ms }
+                if (forward + 0.5).abs() < f32::EPSILON
+                    && (turn + 0.25).abs() < f32::EPSILON
+                    && duration_ms == 200
+        ));
+        assert_eq!(speed_parser("0.5"), Ok(0.5));
+        assert!(speed_parser("-0.1").is_err());
+        assert!(speed_parser("1.1").is_err());
+        assert!(axis_parser("-1").is_ok());
+    }
+
+    /// The error clap shows for a bad action has to name the valid ones.
+    #[test]
+    fn action_errors_list_the_choices() {
+        let err = parse_control_line("action fly").unwrap_err().to_string();
+        assert!(err.contains("eyes-on"), "{err}");
     }
 
     #[test]

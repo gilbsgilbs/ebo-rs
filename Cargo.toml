@@ -2,9 +2,12 @@
 name = "ebo-rs"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "Standalone Enabot EBO SE controller (TUTK/Kalay client in Rust)"
 license = "GPL-3.0-or-later"
+
+[lints.clippy]
+pedantic = "warn"
 
 [[bin]]
 name = "ebo"

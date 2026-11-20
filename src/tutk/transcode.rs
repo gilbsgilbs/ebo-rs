@@ -16,26 +16,26 @@ const ROTATE_B: [u32; 4] = [3, 7, 11, 15];
 
 /// Rotate each of a block's four 32-bit little-endian words right.
 fn rotate_right(dst: &mut [u8], src: &[u8], amounts: [u32; 4]) {
-    for ((out, word), amount) in dst
-        .chunks_exact_mut(4)
-        .zip(src.chunks_exact(4))
-        .zip(amounts)
-    {
-        let value = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
-        out.copy_from_slice(&value.rotate_right(amount).to_le_bytes());
+    for ((out, word), amount) in words_mut(dst).zip(words(src)).zip(amounts) {
+        *out = u32::from_le_bytes(*word).rotate_right(amount).to_le_bytes();
     }
 }
 
 /// Rotate each of a block's four 32-bit little-endian words left.
 fn rotate_left(dst: &mut [u8], src: &[u8], amounts: [u32; 4]) {
-    for ((out, word), amount) in dst
-        .chunks_exact_mut(4)
-        .zip(src.chunks_exact(4))
-        .zip(amounts)
-    {
-        let value = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
-        out.copy_from_slice(&value.rotate_left(amount).to_le_bytes());
+    for ((out, word), amount) in words_mut(dst).zip(words(src)).zip(amounts) {
+        *out = u32::from_le_bytes(*word).rotate_left(amount).to_le_bytes();
     }
+}
+
+/// A block's 32-bit words. A trailing remainder, which only the tail path has,
+/// is not a word and is skipped.
+fn words(block: &[u8]) -> impl Iterator<Item = &[u8; 4]> {
+    block.as_chunks::<4>().0.iter()
+}
+
+fn words_mut(block: &mut [u8]) -> impl Iterator<Item = &mut [u8; 4]> {
+    block.as_chunks_mut::<4>().0.iter_mut()
 }
 
 /// XOR a block with the key, which is as long as the longest block.

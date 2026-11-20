@@ -1,5 +1,3 @@
-#![warn(clippy::pedantic)]
-
 //! Mock-robot test of the RDT packet layer (hello, server data + ack, client
 //! data). This validates our framing, not the robot's exact state machine.
 
@@ -7,7 +5,7 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use ebo_rs::tutk::iotc::{Iotc, LAN_PORT};
+use ebo_rs::tutk::iotc::Iotc;
 use ebo_rs::tutk::rdt::RdtChannel;
 use ebo_rs::tutk::transcode::{reverse_transcode_blob, transcode_blob};
 use tokio::net::UdpSocket;
@@ -125,10 +123,8 @@ async fn mock_robot(server: UdpSocket) -> Result<()> {
 
 #[tokio::test]
 async fn rdt_hello_data_and_ack() {
-    let Ok(server) = UdpSocket::bind(("127.0.0.1", LAN_PORT)).await else {
-        eprintln!("skipping: UDP {LAN_PORT} is already in use");
-        return;
-    };
+    let server = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind mock robot");
+    let port = server.local_addr().expect("mock robot address").port();
 
     let mock = tokio::spawn(mock_robot(server));
 
@@ -136,7 +132,7 @@ async fn rdt_hello_data_and_ack() {
         "0123456789ABCDEFGHIJ",
         "ABC12345",
         Some(Ipv4Addr::LOCALHOST),
-        None,
+        Some(port),
     )
     .await
     .expect("mock discovery/session");

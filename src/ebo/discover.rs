@@ -56,10 +56,10 @@ pub async fn wait_for_announcement(wait: Duration) -> Result<Ipv4Addr> {
             continue;
         };
         let text = String::from_utf8_lossy(&buf[..n]);
-        if text.contains(ANNOUNCE_READY) {
-            if let std::net::IpAddr::V4(ip) = from.ip() {
-                return Ok(ip);
-            }
+        if text.contains(ANNOUNCE_READY)
+            && let std::net::IpAddr::V4(ip) = from.ip()
+        {
+            return Ok(ip);
         }
         if text.contains(ANNOUNCE_LINKED) {
             bail!("robot is already linked to another account (pairing mode refused)");
