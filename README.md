@@ -92,7 +92,7 @@ the features affected by each optional value. In short:
 |---------|------------------------------|
 | `uid`, `token`, `identity` | Required. Missing values cause a startup error; nothing works. |
 | `auth_key` | Uses the built-in static string from the ROLA app; no feature is lost. A wrong override prevents discovery and session setup. |
-| `robot_ip` | Falls back to broadcast, ARP and subnet sweep; the high-port scan is unavailable, so the robot may not be found. |
+| `robot_ip` | Recommended. Falls back to broadcast, ARP and a subnet sweep, which only probe ports 32761 and 47340; the high-port scan needs this setting, so a robot that rebooted onto another high port will not be found. |
 | `robot_port` | The client scans the robot's high UDP ports. A wrong value prevents connection. |
 | `start_token` | The `0x9930` message is skipped. Recommended; on firmware requiring that message, video/audio may not start while status and control work. |
 | `user_id` | `ebo discover` requires it, via this setting or `--user-id`. |
@@ -199,8 +199,9 @@ A few pieces are implemented here rather than pulled from a crate:
   DTLS (`1`) or plaintext AV/RDT (`0`); the EBO SE uses `0`. Datagrams use
   TUTK's fixed `Charlie is the designer of P2P!!` transform (public
   obfuscation, not encryption). Broadcast is often filtered, so the client also
-  tries ARP, a unicast sweep of the local `/24`, and a high-port scan when
-  `robot_ip` is set.
+  tries a directed broadcast per interface (taken from the interface list, not
+  from a route lookup, so it works with no default route), ARP, a unicast sweep
+  of the local `/24`, and a high-port scan when `robot_ip` is set.
 * **AV**: a DTLS `ClientHello` probe (a fixed 75-byte message with a fresh
   random; the firmware answers with a debug string rather than a handshake, so
   no DTLS session is ever established), then a 570/572-byte plaintext login whose

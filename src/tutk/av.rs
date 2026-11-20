@@ -443,11 +443,8 @@ impl AvSession {
         p[12..14].copy_from_slice(&self.seq_recv_cmd2.to_le_bytes());
         p[18..20].copy_from_slice(&self.seq_send_cnt.to_le_bytes());
         self.seq_send_cnt = self.seq_send_cnt.wrapping_add(1);
-        p[20..22].copy_from_slice(
-            &u16::try_from(now & 0xffff)
-                .expect("timestamp")
-                .to_le_bytes(),
-        );
+        // The low 16 bits of the timestamp, which is what this field holds.
+        p[20..22].copy_from_slice(&now.to_le_bytes()[..2]);
         self.sender.send_plain(0, &p).await
     }
 
@@ -549,6 +546,9 @@ fn msg_av_login(
     );
     b[18..20].copy_from_slice(&flags.to_le_bytes());
     b[20..28].copy_from_slice(&random_id);
+    // The identity field starts at +24 and so overwrites the last four bytes of
+    // the random id written just above. That is what the working login does, and
+    // it is hardware-validated, so the overlap is deliberate rather than a bug.
     let n = identity.len().min(256);
     b[24..24 + n].copy_from_slice(&identity.as_bytes()[..n]);
     // EBO firmware expects SHA-256(token) at +281, preceded by a zero byte,

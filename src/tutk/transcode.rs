@@ -9,119 +9,85 @@
 /// datagram; it is built in and not configurable.
 const KEY: &[u8; 32] = b"Charlie is the designer of P2P!!";
 
+/// Rotation amounts for a block's four 32-bit words. The C implementation
+/// writes these as `i + 1` and `i + 3` over byte offsets 0, 4, 8 and 12.
+const ROTATE_A: [u32; 4] = [1, 5, 9, 13];
+const ROTATE_B: [u32; 4] = [3, 7, 11, 15];
+
+/// Rotate each of a block's four 32-bit little-endian words right.
+fn rotate_right(dst: &mut [u8], src: &[u8], amounts: [u32; 4]) {
+    for ((out, word), amount) in dst
+        .chunks_exact_mut(4)
+        .zip(src.chunks_exact(4))
+        .zip(amounts)
+    {
+        let value = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+        out.copy_from_slice(&value.rotate_right(amount).to_le_bytes());
+    }
+}
+
+/// Rotate each of a block's four 32-bit little-endian words left.
+fn rotate_left(dst: &mut [u8], src: &[u8], amounts: [u32; 4]) {
+    for ((out, word), amount) in dst
+        .chunks_exact_mut(4)
+        .zip(src.chunks_exact(4))
+        .zip(amounts)
+    {
+        let value = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+        out.copy_from_slice(&value.rotate_left(amount).to_le_bytes());
+    }
+}
+
+/// XOR a block with the key, which is as long as the longest block.
+fn xor_key(dst: &mut [u8], src: &[u8]) {
+    for ((out, byte), key) in dst.iter_mut().zip(src).zip(KEY) {
+        *out = byte ^ key;
+    }
+}
+
 /// Apply the 16-byte-block transform to `src`.
 ///
 /// Blocks are processed independently; the remaining tail (0..15 bytes) is
 /// XOR-ed and permuted with the same 16-byte key.
-///
-/// # Panics
-/// This function does not panic for any input; the internal block indexes are
-/// guarded by the loop bounds.
 #[must_use]
 pub fn transcode_partial(src: &[u8]) -> Vec<u8> {
     let mut dst = vec![0u8; src.len()];
     let mut tmp = vec![0u8; src.len()];
     let mut offset = 0usize;
-    let mut left = src.len();
 
-    while left >= 16 {
-        for i in (0..16).step_by(4) {
-            let x = u32::from_le_bytes([
-                src[offset + i],
-                src[offset + i + 1],
-                src[offset + i + 2],
-                src[offset + i + 3],
-            ]);
-            tmp[offset + i..offset + i + 4].copy_from_slice(
-                &x.rotate_right(u32::try_from(i).expect("block offset fits in u32") + 1)
-                    .to_le_bytes(),
-            );
-        }
-
-        for i in 0..16 {
-            dst[offset + i] = tmp[offset + i] ^ KEY[i];
-        }
-
-        swap16_in_place(&mut tmp[offset..offset + 16], &dst[offset..offset + 16]);
-
-        for i in (0..16).step_by(4) {
-            let x = u32::from_le_bytes([
-                tmp[offset + i],
-                tmp[offset + i + 1],
-                tmp[offset + i + 2],
-                tmp[offset + i + 3],
-            ]);
-            dst[offset + i..offset + i + 4].copy_from_slice(
-                &x.rotate_right(u32::try_from(i).expect("block offset fits in u32") + 3)
-                    .to_le_bytes(),
-            );
-        }
-
-        offset += 16;
-        left -= 16;
+    while src.len() - offset >= 16 {
+        let (a, b) = (offset, offset + 16);
+        rotate_right(&mut tmp[a..b], &src[a..b], ROTATE_A);
+        xor_key(&mut dst[a..b], &tmp[a..b]);
+        swap16_in_place(&mut tmp[a..b], &dst[a..b]);
+        rotate_right(&mut dst[a..b], &tmp[a..b], ROTATE_B);
+        offset = b;
     }
 
-    for i in 0..left {
-        tmp[offset + i] = src[offset + i] ^ KEY[i];
-    }
-    swap_tail(&mut dst[offset..offset + left], &tmp[offset..offset + left]);
+    xor_key(&mut tmp[offset..], &src[offset..]);
+    swap_tail(&mut dst[offset..], &tmp[offset..]);
 
     dst
 }
 
 /// Reverse of [`transcode_partial`].
-///
-/// # Panics
-/// This function does not panic for any input; the internal block indexes are
-/// guarded by the loop bounds.
 #[must_use]
 pub fn reverse_transcode_partial(src: &[u8]) -> Vec<u8> {
     let mut dst = vec![0u8; src.len()];
     let mut tmp = vec![0u8; src.len()];
     let mut offset = 0usize;
-    let mut left = src.len();
 
-    while left >= 16 {
-        for i in (0..16).step_by(4) {
-            let x = u32::from_le_bytes([
-                src[offset + i],
-                src[offset + i + 1],
-                src[offset + i + 2],
-                src[offset + i + 3],
-            ]);
-            tmp[offset + i..offset + i + 4].copy_from_slice(
-                &x.rotate_left(u32::try_from(i).expect("block offset fits in u32") + 3)
-                    .to_le_bytes(),
-            );
-        }
-
-        swap16_in_place(&mut dst[offset..offset + 16], &tmp[offset..offset + 16]);
-
-        for i in 0..16 {
-            tmp[offset + i] = dst[offset + i] ^ KEY[i];
-        }
-
-        for i in (0..16).step_by(4) {
-            let x = u32::from_le_bytes([
-                tmp[offset + i],
-                tmp[offset + i + 1],
-                tmp[offset + i + 2],
-                tmp[offset + i + 3],
-            ]);
-            dst[offset + i..offset + i + 4].copy_from_slice(
-                &x.rotate_left(u32::try_from(i).expect("block offset fits in u32") + 1)
-                    .to_le_bytes(),
-            );
-        }
-
-        offset += 16;
-        left -= 16;
+    while src.len() - offset >= 16 {
+        let (a, b) = (offset, offset + 16);
+        rotate_left(&mut tmp[a..b], &src[a..b], ROTATE_B);
+        swap16_in_place(&mut dst[a..b], &tmp[a..b]);
+        xor_key(&mut tmp[a..b], &dst[a..b]);
+        rotate_left(&mut dst[a..b], &tmp[a..b], ROTATE_A);
+        offset = b;
     }
 
-    swap_tail(&mut tmp[offset..offset + left], &src[offset..offset + left]);
-    for i in 0..left {
-        dst[offset + i] = tmp[offset + i] ^ KEY[i];
-    }
+    swap_tail(&mut tmp[offset..], &src[offset..]);
+    xor_key(&mut dst[offset..], &tmp[offset..]);
 
     dst
 }

@@ -24,6 +24,10 @@ use super::transcode::{reverse_transcode_blob, transcode_blob};
 /// Default TUTK LAN search/listen port.
 pub const LAN_PORT: u16 = 32761;
 
+/// A high port the EBO has been observed to pick at boot. The firmware chooses
+/// a new one on each boot, so this is only a first guess before the scan.
+const OBSERVED_HIGH_PORT: u16 = 47340;
+
 const CMD_DISCO_REQ: u16 = 0x0601;
 const CMD_DISCO_RES: u16 = 0x0602;
 const CMD_SESSION_REQ: u16 = 0x0401;
@@ -35,7 +39,8 @@ const CMD_KEEPALIVE_REQ: u16 = 0x0427;
 const CMD_KEEPALIVE_RES: u16 = 0x0428;
 
 const IOTC_CHANNEL_MAIN: u8 = 0;
-const IOTC_CHANNEL_RDT: u8 = 1;
+/// Channel carrying RDT, and therefore `MAVLink` control and status.
+pub const CHANNEL_RDT: u8 = 1;
 
 /// TUTK version advertised in the discovery packet: 4.3.9.1, matching the
 /// TUTK build loaded by the ROLA app (`4.3.9.1-0-g0289dfa-R1_openssl_android`).
@@ -127,11 +132,7 @@ impl Iotc {
 
     #[must_use]
     pub fn remote_addr(&self) -> SocketAddr {
-        *self
-            .sender
-            .remote
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.sender.remote()
     }
 }
 
@@ -154,6 +155,23 @@ impl IotcSender {
         self.send_data_flag(channel, payload, 0).await
     }
 
+    /// The address this session is currently talking to.
+    #[must_use]
+    pub fn remote(&self) -> SocketAddr {
+        *self
+            .remote
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Follow the peer when it moves the session to another port.
+    fn set_remote_port(&self, port: u16) {
+        self.remote
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_port(port);
+    }
+
     async fn send_data_flag(&self, channel: u8, payload: &[u8], flag: u8) -> Result<()> {
         // The packet's body-size field is 16 bits, so an over-long payload is a
         // caller error rather than a panic. `ebo raw-mavlink` takes its bytes
@@ -174,12 +192,8 @@ impl IotcSender {
             body_size,
         );
         let wire = transcode_blob(&pkt);
-        let remote = *self
-            .remote
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         tracing::trace!(channel, len = wire.len(), "IOTC TX");
-        self.socket.send_to(&wire, remote).await?;
+        self.socket.send_to(&wire, self.remote()).await?;
         Ok(())
     }
 }
@@ -207,19 +221,14 @@ async fn receive_loop(
         let Ok((n, from)) = sender.socket.recv_from(&mut buf).await else {
             break;
         };
-        {
-            let mut remote = sender
-                .remote
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if from.ip() != remote.ip() {
-                continue;
-            }
-            // TUTK peers may move the session to the source port of their
-            // latest packet (the discovery reply port is not always stable).
-            if from.port() != remote.port() {
-                remote.set_port(from.port());
-            }
+        let remote = sender.remote();
+        if from.ip() != remote.ip() {
+            continue;
+        }
+        // TUTK peers may move the session to the source port of their latest
+        // packet (the discovery reply port is not always stable).
+        if from.port() != remote.port() {
+            sender.set_remote_port(from.port());
         }
         let data = reverse_transcode_blob(&buf[..n]);
         if data.len() < 16 {
@@ -256,7 +265,7 @@ async fn receive_loop(
                 );
                 let sent = match channel {
                     IOTC_CHANNEL_MAIN => main_tx.send(payload).await.is_ok(),
-                    IOTC_CHANNEL_RDT => rdt_tx.send(payload).await.is_ok(),
+                    CHANNEL_RDT => rdt_tx.send(payload).await.is_ok(),
                     _ => true,
                 };
                 if !sent {
@@ -277,7 +286,7 @@ async fn discover_robot(
     robot_port: Option<u16>,
 ) -> Result<(SocketAddr, [u8; 8])> {
     let request_sid = crate::random::bytes::<8>();
-    let targets = discovery_targets(robot_ip, robot_port).await;
+    let targets = discovery_targets(robot_ip, robot_port);
     let packet = transcode_blob(&msg_disco(uid, auth_key, request_sid, 1));
     // TUTK's first discovery accepts an all-zero session id; the robot
     // returns the session id it wants us to use.
@@ -324,9 +333,20 @@ async fn discover_robot(
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 
+    // Which advice applies depends on how we were asked to look: the high-port
+    // scan, which is what actually finds a rebooted EBO, needs `robot_ip`.
+    if robot_ip.is_some() {
+        bail!(
+            "no TUTK discovery response from {} (the robot may be powered off or on \
+             another subnet, or another TUTK client may hold its single session)",
+            robot_ip.map_or_else(String::new, |ip| ip.to_string())
+        );
+    }
     bail!(
-        "no TUTK discovery response from robot (check robot_ip and the robot's \
-         Wi-Fi; another TUTK client may also hold its single session)"
+        "no TUTK discovery response from robot. Without `robot_ip` only the classic \
+         port {LAN_PORT} and port {OBSERVED_HIGH_PORT} are probed, and the EBO picks a \
+         new high UDP port at boot: set `robot_ip` in the configuration to enable the \
+         high-port scan, or run `ebo discover` to find the robot's address"
     )
 }
 
@@ -565,7 +585,7 @@ fn sweep_targets() -> Vec<SocketAddr> {
     ips.dedup();
     let mut targets = Vec::new();
     for ip in ips {
-        for port in [47340, LAN_PORT] {
+        for port in [OBSERVED_HIGH_PORT, LAN_PORT] {
             targets.push(SocketAddr::new(IpAddr::V4(ip), port));
         }
     }
@@ -574,6 +594,7 @@ fn sweep_targets() -> Vec<SocketAddr> {
 
 fn parse_arp_into(ips: &mut Vec<Ipv4Addr>) {
     let Ok(text) = std::fs::read_to_string("/proc/net/arp") else {
+        tracing::debug!("no /proc/net/arp; the discovery sweep will skip known neighbours");
         return;
     };
     for line in text.lines().skip(1) {
@@ -587,37 +608,51 @@ fn parse_arp_into(ips: &mut Vec<Ipv4Addr>) {
     }
 }
 
-async fn discovery_targets(robot_ip: Option<Ipv4Addr>, robot_port: Option<u16>) -> Vec<SocketAddr> {
+fn discovery_targets(robot_ip: Option<Ipv4Addr>, robot_port: Option<u16>) -> Vec<SocketAddr> {
     if let Some(ip) = robot_ip {
         if let Some(port) = robot_port {
             return vec![SocketAddr::new(IpAddr::V4(ip), port)];
         }
-        // The EBO's TUTK data/session endpoint answers on a high port chosen
-        // at boot; these are the common values and the classic discovery port.
+        // The EBO's TUTK data/session endpoint answers on a high port chosen at
+        // boot; try the observed one and the classic discovery port before the
+        // scan takes over.
         return vec![
-            SocketAddr::new(IpAddr::V4(ip), 47340),
+            SocketAddr::new(IpAddr::V4(ip), OBSERVED_HIGH_PORT),
             SocketAddr::new(IpAddr::V4(ip), LAN_PORT),
         ];
     }
 
     let mut targets = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), LAN_PORT)];
-
-    // Directed broadcast for the local /24 is more reliable than
-    // 255.255.255.255 on some Wi-Fi routers.
-    if let Ok(probe) = UdpSocket::bind("0.0.0.0:0").await {
-        if probe.connect("8.8.8.8:80").await.is_ok() {
-            if let Ok(local) = probe.local_addr() {
-                if let IpAddr::V4(v4) = local.ip() {
-                    let o = v4.octets();
-                    targets.push(SocketAddr::new(
-                        IpAddr::V4(Ipv4Addr::new(o[0], o[1], o[2], 255)),
-                        LAN_PORT,
-                    ));
-                }
-            }
-        }
-    }
+    // A directed broadcast is more reliable than 255.255.255.255 on some Wi-Fi
+    // routers. Taking it from the interface list rather than from a route
+    // lookup keeps this working on a network with no default route.
+    targets.extend(
+        broadcast_addresses()
+            .into_iter()
+            .map(|ip| SocketAddr::new(IpAddr::V4(ip), LAN_PORT)),
+    );
     targets
+}
+
+/// The IPv4 broadcast address of every non-loopback interface.
+fn broadcast_addresses() -> Vec<Ipv4Addr> {
+    let Ok(interfaces) = if_addrs::get_if_addrs() else {
+        tracing::debug!("cannot list interfaces; using the global broadcast address only");
+        return Vec::new();
+    };
+    interfaces
+        .into_iter()
+        .filter(|iface| !iface.is_loopback())
+        .filter_map(|iface| {
+            let if_addrs::IfAddr::V4(v4) = iface.addr else {
+                return None;
+            };
+            v4.broadcast.or_else(|| {
+                let (ip, mask) = (u32::from(v4.ip), u32::from(v4.netmask));
+                (mask != 0).then(|| Ipv4Addr::from((ip & mask) | !mask))
+            })
+        })
+        .collect()
 }
 
 fn put16(b: &mut [u8], off: usize, v: u16) {
@@ -704,7 +739,6 @@ fn copy_str(dst: &mut [u8], src: &str, max: usize) {
     let n = src.len().min(max).min(dst.len());
     dst[..n].copy_from_slice(&src.as_bytes()[..n]);
 }
-pub const CHANNEL_RDT: u8 = IOTC_CHANNEL_RDT;
 
 #[cfg(test)]
 mod tests {
