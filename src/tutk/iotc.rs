@@ -1,0 +1,719 @@
+//! Minimal IOTC (TUTK/Kalay) LAN transport.
+//!
+//! The robot is a TUTK device. On the LAN the client performs a small UDP
+//! discovery/session handshake and then carries AV/RDT data in IOTC packets
+//! (command `0x0407`, response `0x0408`). Discovery first tries the classic
+//! port 32761 and, when `robot_ip` is pinned, scans the high UDP range for the
+//! port the robot chose at boot.
+//!
+//! Only the direct LAN path is implemented. There is no master server, relay,
+//! NAT traversal, or cloud account involved.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+use super::transcode::{reverse_transcode_blob, transcode_blob};
+
+/// Default TUTK LAN search/listen port.
+pub const LAN_PORT: u16 = 32761;
+
+const CMD_DISCO_REQ: u16 = 0x0601;
+const CMD_DISCO_RES: u16 = 0x0602;
+const CMD_SESSION_REQ: u16 = 0x0401;
+const CMD_SESSION_ACK: u16 = 0x0402;
+const CMD_SESSION_RES: u16 = 0x0404;
+const CMD_DATA_TX: u16 = 0x0407;
+const CMD_DATA_RX: u16 = 0x0408;
+const CMD_KEEPALIVE_REQ: u16 = 0x0427;
+const CMD_KEEPALIVE_RES: u16 = 0x0428;
+
+const IOTC_CHANNEL_MAIN: u8 = 0;
+const IOTC_CHANNEL_RDT: u8 = 1;
+
+/// TUTK version advertised in the discovery packet: 4.3.9.1, matching the
+/// TUTK build loaded by the ROLA app (`4.3.9.1-0-g0289dfa-R1_openssl_android`).
+const TUTK_VERSION: [u8; 4] = [0x01, 0x09, 0x03, 0x04];
+
+/// A connected IOTC session before its channels are split.
+pub struct Iotc {
+    sender: IotcSender,
+    main_rx: mpsc::Receiver<Vec<u8>>,
+    rdt_rx: mpsc::Receiver<Vec<u8>>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+/// Cloneable write side of an IOTC session.
+#[derive(Clone)]
+pub struct IotcSender {
+    socket: Arc<UdpSocket>,
+    remote: Arc<Mutex<SocketAddr>>,
+    sid: [u8; 8],
+    seq: Arc<AtomicU16>,
+}
+
+/// Read side for one IOTC channel.
+pub struct IotcReceiver {
+    rx: mpsc::Receiver<Vec<u8>>,
+    name: &'static str,
+}
+
+impl Iotc {
+    /// Discover a robot and establish a direct LAN IOTC session.
+    ///
+    /// # Errors
+    /// Returns an error if no robot responds to discovery, or if the session
+    /// handshake times out or fails.
+    pub async fn connect(
+        uid: &str,
+        auth_key: &str,
+        robot_ip: Option<Ipv4Addr>,
+        robot_port: Option<u16>,
+    ) -> Result<Self> {
+        let socket = UdpSocket::bind("0.0.0.0:0").await?;
+        socket.set_broadcast(true)?;
+
+        let (mut remote, sid) =
+            discover_robot(&socket, uid, auth_key, robot_ip, robot_port).await?;
+        remote = session_handshake(&socket, uid, sid, remote).await?;
+
+        let socket = Arc::new(socket);
+        let seq = Arc::new(AtomicU16::new(0));
+        let sender = IotcSender {
+            socket: socket.clone(),
+            remote: Arc::new(Mutex::new(remote)),
+            sid,
+            seq,
+        };
+        let (main_tx, main_rx) = mpsc::channel(512);
+        let (rdt_tx, rdt_rx) = mpsc::channel(64);
+        let task = tokio::spawn(receive_loop(sender.clone(), main_tx, rdt_tx));
+
+        Ok(Self {
+            sender,
+            main_rx,
+            rdt_rx,
+            _task: task,
+        })
+    }
+
+    /// Split the session into a write handle and independent AV/RDT readers.
+    #[must_use]
+    pub fn split(self) -> (IotcSender, IotcReceiver, IotcReceiver) {
+        let Self {
+            sender,
+            main_rx,
+            rdt_rx,
+            _task,
+        } = self;
+        (
+            sender.clone(),
+            IotcReceiver {
+                rx: main_rx,
+                name: "AV",
+            },
+            IotcReceiver {
+                rx: rdt_rx,
+                name: "RDT",
+            },
+        )
+    }
+
+    #[must_use]
+    pub fn remote_addr(&self) -> SocketAddr {
+        *self
+            .sender
+            .remote
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl IotcSender {
+    /// Send an IOTC data packet on `channel` (0 = AV/DTLS, 1 = RDT).
+    ///
+    /// This sets the DTLS flag (`b[15] = 1`). Use [`IotcSender::send_plain`]
+    /// for the EBO's plaintext AV data.
+    ///
+    /// # Errors
+    /// Returns an error if the UDP datagram cannot be sent.
+    pub async fn send_data(&self, channel: u8, payload: &[u8]) -> Result<()> {
+        self.send_data_flag(channel, payload, 1).await
+    }
+
+    /// Send plaintext AV/RDT data (`b[15] = 0`).
+    ///
+    /// # Errors
+    /// Returns an error if the UDP datagram cannot be sent.
+    pub async fn send_plain(&self, channel: u8, payload: &[u8]) -> Result<()> {
+        self.send_data_flag(channel, payload, 0).await
+    }
+
+    async fn send_data_flag(&self, channel: u8, payload: &[u8], flag: u8) -> Result<()> {
+        let pkt = msg_tx_data(
+            self.sid,
+            self.seq.fetch_add(1, Ordering::Relaxed),
+            channel,
+            payload,
+            flag,
+        );
+        let wire = transcode_blob(&pkt);
+        let remote = *self
+            .remote
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracing::trace!(channel, len = wire.len(), "IOTC TX");
+        self.socket.send_to(&wire, remote).await?;
+        Ok(())
+    }
+}
+
+impl IotcReceiver {
+    /// Receive the next payload for this channel.
+    ///
+    /// # Errors
+    /// Returns an error when the receive task has stopped.
+    pub async fn recv(&mut self) -> Result<Vec<u8>> {
+        self.rx
+            .recv()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("{} receive task stopped", self.name))
+    }
+}
+
+async fn receive_loop(
+    sender: IotcSender,
+    main_tx: mpsc::Sender<Vec<u8>>,
+    rdt_tx: mpsc::Sender<Vec<u8>>,
+) {
+    let mut buf = vec![0u8; 2048];
+    loop {
+        let Ok((n, from)) = sender.socket.recv_from(&mut buf).await else {
+            break;
+        };
+        {
+            let mut remote = sender
+                .remote
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if from.ip() != remote.ip() {
+                continue;
+            }
+            // TUTK peers may move the session to the source port of their
+            // latest packet (the discovery reply port is not always stable).
+            if from.port() != remote.port() {
+                remote.set_port(from.port());
+            }
+        }
+        let data = reverse_transcode_blob(&buf[..n]);
+        if data.len() < 16 {
+            continue;
+        }
+        let command = u16::from_le_bytes([data[8], data[9]]);
+        tracing::trace!(
+            command = format!("0x{command:04x}"),
+            len = data.len(),
+            "IOTC RX"
+        );
+        match command {
+            CMD_KEEPALIVE_RES => {
+                if data.len() > 24 {
+                    let reply = msg_keepalive(&data[16..24]);
+                    let wire = transcode_blob(&reply);
+                    let _ = sender.socket.send_to(&wire, from).await;
+                }
+            }
+            CMD_KEEPALIVE_REQ => {
+                let end = 24.min(data.len());
+                let reply = msg_keepalive(&data[16..end]);
+                let wire = transcode_blob(&reply);
+                let _ = sender.socket.send_to(&wire, from).await;
+            }
+            CMD_DATA_RX if data.len() > 28 => {
+                let channel = data[14];
+                let payload = data[28..].to_vec();
+                tracing::trace!(
+                    channel,
+                    len = payload.len(),
+                    hex = %hex::encode(&payload[..payload.len().min(64)]),
+                    "IOTC data payload"
+                );
+                let sent = match channel {
+                    IOTC_CHANNEL_MAIN => main_tx.send(payload).await.is_ok(),
+                    IOTC_CHANNEL_RDT => rdt_tx.send(payload).await.is_ok(),
+                    _ => true,
+                };
+                if !sent {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Collect the addresses to try for LAN discovery.
+async fn discover_robot(
+    socket: &UdpSocket,
+    uid: &str,
+    auth_key: &str,
+    robot_ip: Option<Ipv4Addr>,
+    robot_port: Option<u16>,
+) -> Result<(SocketAddr, [u8; 8])> {
+    let request_sid = crate::random::bytes::<8>();
+    let targets = discovery_targets(robot_ip, robot_port).await;
+    let packet = transcode_blob(&msg_disco(uid, auth_key, request_sid, 1));
+    // TUTK's first discovery accepts an all-zero session id; the robot
+    // returns the session id it wants us to use.
+    let zero_packet = transcode_blob(&msg_disco(uid, auth_key, [0u8; 8], 1));
+
+    let start = tokio::time::Instant::now();
+    let deadline = start + Duration::from_secs(20);
+    let mut scanned = false;
+    let mut swept = false;
+    loop {
+        for target in &targets {
+            tracing::trace!(target = %target, "IOTC discovery TX");
+            socket.send_to(&packet, *target).await?;
+            socket.send_to(&zero_packet, *target).await?;
+        }
+
+        if let Some(found) =
+            drain_disco_reply(socket, uid, request_sid, Duration::from_millis(700)).await?
+        {
+            return Ok(found);
+        }
+
+        let elapsed = start.elapsed();
+        if !scanned
+            && elapsed > Duration::from_secs(1)
+            && let (Some(ip), None) = (robot_ip, robot_port)
+        {
+            scanned = true;
+            if let Some(found) = discover_port_scan(socket, uid, auth_key, ip, request_sid).await? {
+                return Ok(found);
+            }
+        }
+
+        if !swept && robot_port.is_none() && elapsed > Duration::from_secs(2) {
+            swept = true;
+            if let Some(found) = discover_sweep(socket, uid, auth_key, request_sid).await? {
+                return Ok(found);
+            }
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    bail!(
+        "no TUTK discovery response from robot (check robot_ip and the robot's \
+         Wi-Fi; another TUTK client may also hold its single session)"
+    )
+}
+
+async fn session_handshake(
+    socket: &UdpSocket,
+    uid: &str,
+    sid: [u8; 8],
+    mut remote: SocketAddr,
+) -> Result<SocketAddr> {
+    // Both sides exchange 0x0401 (request), 0x0402 (accept) and 0x0404
+    // (ready); the EBO only starts its AV server after receiving our 0x0404.
+    let start = tokio::time::Instant::now();
+    let mut last_req = start - Duration::from_secs(1);
+    let mut sent_ready = false;
+    let mut got_ready = false;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now.duration_since(start) > Duration::from_secs(3) {
+            break;
+        }
+        if now.duration_since(last_req) >= Duration::from_millis(250) {
+            socket
+                .send_to(
+                    &transcode_blob(&msg_session(uid, sid, CMD_SESSION_REQ)),
+                    remote,
+                )
+                .await?;
+            last_req = now;
+        }
+        let got = timeout(Duration::from_millis(20), async {
+            let mut buf = [0u8; 2048];
+            let (n, from) = socket.recv_from(&mut buf).await?;
+            let data = reverse_transcode_blob(&buf[..n]);
+            Ok::<_, std::io::Error>((from, data))
+        })
+        .await;
+        if let Ok(Ok((from, data))) = got {
+            remote = from;
+            if data.len() >= 16 {
+                let cmd = u16::from_le_bytes([data[8], data[9]]);
+                tracing::trace!(cmd = format!("0x{cmd:04x}"), "IOTC session RX");
+                match cmd {
+                    CMD_SESSION_REQ => {
+                        tracing::trace!("IOTC session TX 0x0402");
+                        socket
+                            .send_to(
+                                &transcode_blob(&msg_session(uid, sid, CMD_SESSION_ACK)),
+                                remote,
+                            )
+                            .await?;
+                    }
+                    CMD_SESSION_ACK => {
+                        tracing::trace!("IOTC session TX 0x0402+0x0404");
+                        socket
+                            .send_to(
+                                &transcode_blob(&msg_session(uid, sid, CMD_SESSION_ACK)),
+                                remote,
+                            )
+                            .await?;
+                        socket
+                            .send_to(
+                                &transcode_blob(&msg_session(uid, sid, CMD_SESSION_RES)),
+                                remote,
+                            )
+                            .await?;
+                        sent_ready = true;
+                    }
+                    CMD_SESSION_RES => {
+                        got_ready = true;
+                        if !sent_ready {
+                            tracing::trace!("IOTC session TX 0x0404");
+                            socket
+                                .send_to(
+                                    &transcode_blob(&msg_session(uid, sid, CMD_SESSION_RES)),
+                                    remote,
+                                )
+                                .await?;
+                            sent_ready = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if sent_ready && got_ready && start.elapsed() > Duration::from_millis(500) {
+            break;
+        }
+    }
+    Ok(remote)
+}
+
+fn parse_disco(data: &[u8], uid: &str, probe: [u8; 8]) -> Option<[u8; 8]> {
+    if data.len() < 16 || u16::from_le_bytes([data[8], data[9]]) != CMD_DISCO_RES {
+        return None;
+    }
+    if data.len() >= 36 && &data[16..36] != uid.as_bytes().get(..20).unwrap_or(&[]) {
+        return None;
+    }
+    let mut sid = if data.len() >= 28 {
+        let mut sid = [0u8; 8];
+        let start = data.len().saturating_sub(12);
+        sid.copy_from_slice(&data[start..start + 8]);
+        sid
+    } else {
+        probe
+    };
+    if sid == [0u8; 8] {
+        sid = probe;
+    }
+    Some(sid)
+}
+
+/// Find the robot's IOTC port when the firmware does not answer the classic
+/// discovery port. A sleeping EBO still answers on the high UDP port chosen at
+/// boot, but that port is not advertised on the LAN; clients that use TUTK's
+/// cloud can learn it there. A short local scan avoids that dependency.
+async fn discover_port_scan(
+    socket: &UdpSocket,
+    uid: &str,
+    auth_key: &str,
+    ip: Ipv4Addr,
+    probe: [u8; 8],
+) -> Result<Option<(SocketAddr, [u8; 8])>> {
+    const BATCH: u16 = 2000;
+    const RANGES: [(u16, u16); 2] = [(30000, 50000), (50001, 60999)];
+
+    let packet = transcode_blob(&msg_disco(uid, auth_key, probe, 1));
+    for (start, end) in RANGES {
+        tracing::debug!(%ip, start, end, "scanning robot UDP ports for IOTC");
+        let mut port = start;
+        while port <= end {
+            let batch_end = port.saturating_add(BATCH - 1).min(end);
+            for candidate in port..=batch_end {
+                let _ = socket
+                    .send_to(&packet, SocketAddr::new(IpAddr::V4(ip), candidate))
+                    .await;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            if batch_end == end {
+                break;
+            }
+            port = batch_end + 1;
+        }
+        if let Some(found) = drain_disco_reply(socket, uid, probe, Duration::from_secs(2)).await? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+async fn drain_disco_reply(
+    socket: &UdpSocket,
+    uid: &str,
+    probe: [u8; 8],
+    duration: Duration,
+) -> Result<Option<(SocketAddr, [u8; 8])>> {
+    let mut buf = [0u8; 2048];
+    let deadline = tokio::time::Instant::now() + duration;
+    while tokio::time::Instant::now() < deadline {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(Ok((n, from))) = timeout(
+            left.min(Duration::from_millis(200)),
+            socket.recv_from(&mut buf),
+        )
+        .await
+        else {
+            continue;
+        };
+        let data = reverse_transcode_blob(&buf[..n]);
+        if let Some(sid) = parse_disco(&data, uid, probe) {
+            tracing::info!(%from, "found robot IOTC port");
+            return Ok(Some((from, sid)));
+        }
+    }
+    Ok(None)
+}
+
+async fn discover_sweep(
+    socket: &UdpSocket,
+    uid: &str,
+    auth_key: &str,
+    probe: [u8; 8],
+) -> Result<Option<(SocketAddr, [u8; 8])>> {
+    let targets = sweep_targets();
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    tracing::debug!(count = targets.len(), "IOTC unicast discovery sweep");
+    let pkt = transcode_blob(&msg_disco(uid, auth_key, probe, 1));
+    for target in &targets {
+        let _ = socket.send_to(&pkt, *target).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut buf = [0u8; 2048];
+    while tokio::time::Instant::now() < deadline {
+        let left = deadline - tokio::time::Instant::now();
+        let Ok(Ok((n, from))) = timeout(left, socket.recv_from(&mut buf)).await else {
+            continue;
+        };
+        let data = reverse_transcode_blob(&buf[..n]);
+        if let Some(sid) = parse_disco(&data, uid, probe) {
+            return Ok(Some((from, sid)));
+        }
+    }
+    Ok(None)
+}
+
+fn sweep_targets() -> Vec<SocketAddr> {
+    let mut ips = Vec::new();
+    parse_arp_into(&mut ips);
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                let ip = u32::from(v4.ip);
+                let mask = u32::from(v4.netmask);
+                if mask == 0 {
+                    continue;
+                }
+                let net = ip & mask;
+                let bcast = net | !mask;
+                let mut start = net.saturating_add(1);
+                let mut end = bcast.saturating_sub(1);
+                if end.saturating_sub(start) > 512 {
+                    start = ip & 0xffff_ff00;
+                    end = start | 0xff;
+                }
+                for host in start..=end {
+                    if host != ip {
+                        ips.push(Ipv4Addr::from(host));
+                    }
+                }
+            }
+        }
+    }
+    ips.sort_unstable();
+    ips.dedup();
+    let mut targets = Vec::new();
+    for ip in ips {
+        for port in [47340, LAN_PORT] {
+            targets.push(SocketAddr::new(IpAddr::V4(ip), port));
+        }
+    }
+    targets
+}
+
+fn parse_arp_into(ips: &mut Vec<Ipv4Addr>) {
+    let Ok(text) = std::fs::read_to_string("/proc/net/arp") else {
+        return;
+    };
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 4
+            && cols[3] != "00:00:00:00:00:00"
+            && let Ok(ip) = cols[0].parse()
+        {
+            ips.push(ip);
+        }
+    }
+}
+
+async fn discovery_targets(robot_ip: Option<Ipv4Addr>, robot_port: Option<u16>) -> Vec<SocketAddr> {
+    if let Some(ip) = robot_ip {
+        if let Some(port) = robot_port {
+            return vec![SocketAddr::new(IpAddr::V4(ip), port)];
+        }
+        // The EBO's TUTK data/session endpoint answers on a high port chosen
+        // at boot; these are the common values and the classic discovery port.
+        return vec![
+            SocketAddr::new(IpAddr::V4(ip), 47340),
+            SocketAddr::new(IpAddr::V4(ip), LAN_PORT),
+        ];
+    }
+
+    let mut targets = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), LAN_PORT)];
+
+    // Directed broadcast for the local /24 is more reliable than
+    // 255.255.255.255 on some Wi-Fi routers.
+    if let Ok(probe) = UdpSocket::bind("0.0.0.0:0").await {
+        if probe.connect("8.8.8.8:80").await.is_ok() {
+            if let Ok(local) = probe.local_addr() {
+                if let IpAddr::V4(v4) = local.ip() {
+                    let o = v4.octets();
+                    targets.push(SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::new(o[0], o[1], o[2], 255)),
+                        LAN_PORT,
+                    ));
+                }
+            }
+        }
+    }
+    targets
+}
+
+fn put16(b: &mut [u8], off: usize, v: u16) {
+    b[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put32(b: &mut [u8], off: usize, v: u32) {
+    b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// TUTK discovery packet (`0x0601`) for stage 1 (with auth key) or stage 2.
+fn msg_disco(uid: &str, auth_key: &str, sid: [u8; 8], stage: u8) -> Vec<u8> {
+    let mut b = vec![0u8; 88];
+    b[..4].copy_from_slice(&[0x04, 0x02, 0x1e, 0x02]);
+    put16(&mut b, 4, 72);
+    put16(&mut b, 8, CMD_DISCO_REQ);
+    put16(&mut b, 10, 0x0021);
+    let body = &mut b[16..];
+    copy_str(&mut body[..20], uid, 20);
+    body[36..40].copy_from_slice(&TUTK_VERSION);
+    body[40..48].copy_from_slice(&sid);
+    body[48] = stage;
+    if stage == 1 && !auth_key.is_empty() {
+        copy_str(&mut body[58..], auth_key, 8);
+    }
+    b
+}
+
+/// TUTK session state packet (`0x0401` / `0x0402` / `0x0404`).
+fn msg_session(uid: &str, sid: [u8; 8], cmd: u16) -> Vec<u8> {
+    let mut b = vec![0u8; 52];
+    b[..4].copy_from_slice(&[0x04, 0x02, 0x1e, 0x02]);
+    put16(&mut b, 4, 36);
+    put16(&mut b, 8, cmd);
+    put16(&mut b, 10, 0x0033);
+    let body = &mut b[16..];
+    copy_str(&mut body[..20], uid, 20);
+    body[20..28].copy_from_slice(&sid);
+    body[32..36].copy_from_slice(&TUTK_VERSION);
+    b
+}
+
+/// IOTC data packet carrying a DTLS record or RDT payload.
+fn msg_tx_data(sid: [u8; 8], seq: u16, channel: u8, payload: &[u8], flag: u8) -> Vec<u8> {
+    let body_size = 12 + payload.len();
+    let mut b = vec![0u8; 16 + body_size];
+    b[..4].copy_from_slice(&[0x04, 0x02, 0x1e, 0x0b]);
+    put16(
+        &mut b,
+        4,
+        u16::try_from(body_size).expect("IOTC packet fits in u16"),
+    );
+    put16(&mut b, 6, seq);
+    put16(&mut b, 8, CMD_DATA_TX);
+    put16(&mut b, 10, 0x0021);
+    b[12] = sid[0];
+    b[13] = sid[1];
+    b[14] = channel;
+    b[15] = flag;
+    put32(&mut b, 16, 0x0000_000c);
+    b[20..28].copy_from_slice(&sid);
+    b[28..].copy_from_slice(payload);
+    b
+}
+
+/// IOTC keepalive response (`0x0428`), echoing the server's 8-byte payload.
+fn msg_keepalive(incoming: &[u8]) -> Vec<u8> {
+    let mut b = vec![0u8; 24];
+    b[..4].copy_from_slice(&[0x04, 0x02, 0x1e, 0x0a]);
+    put16(&mut b, 4, 8);
+    put16(&mut b, 8, CMD_KEEPALIVE_REQ);
+    put16(&mut b, 10, 0x0021);
+    let n = incoming.len().min(8);
+    b[16..16 + n].copy_from_slice(&incoming[..n]);
+    b
+}
+
+fn copy_str(dst: &mut [u8], src: &str, max: usize) {
+    let n = src.len().min(max).min(dst.len());
+    dst[..n].copy_from_slice(&src.as_bytes()[..n]);
+}
+pub const CHANNEL_RDT: u8 = IOTC_CHANNEL_RDT;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disco_packet_shape() {
+        let p = msg_disco("0123456789ABCDEFGHIJ", "ABC12345", [1; 8], 1);
+        assert_eq!(p.len(), 88);
+        assert_eq!(&p[..4], &[0x04, 0x02, 0x1e, 0x02]);
+        assert_eq!(u16::from_le_bytes([p[8], p[9]]), CMD_DISCO_REQ);
+        assert_eq!(&p[16..36], b"0123456789ABCDEFGHIJ");
+        assert_eq!(&p[74..82], b"ABC12345");
+    }
+
+    #[test]
+    fn tx_data_shape() {
+        let p = msg_tx_data([9; 8], 7, 0, &[0xaa, 0xbb], 0);
+        assert_eq!(p.len(), 16 + 12 + 2);
+        assert_eq!(u16::from_le_bytes([p[4], p[5]]), 14);
+        assert_eq!(u16::from_le_bytes([p[6], p[7]]), 7);
+        assert_eq!(u16::from_le_bytes([p[8], p[9]]), CMD_DATA_TX);
+        assert_eq!(p[14], 0);
+        assert_eq!(&p[20..28], &[9; 8]);
+        assert_eq!(&p[28..], &[0xaa, 0xbb]);
+    }
+}

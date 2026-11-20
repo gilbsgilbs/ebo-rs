@@ -1,0 +1,273 @@
+# ebo-rs
+
+A standalone Rust client for the **Enabot EBO SE** robot. It speaks the LAN
+subset of the TUTK/Kalay protocol directly. No phone, app, cloud account, or
+external SDK is required at runtime.
+
+## What is implemented
+
+| Layer | What it does |
+|-------|--------------|
+| `tutk::iotc` | LAN discovery (`0x0601`/`0x0401`), session setup, datagram transform, data/keepalive framing; broadcast, ARP, `/24` unicast sweep, and high-port scan |
+| `tutk::dtls` | DTLS 1.2 ECDHE-PSK client (`TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256`, 0xCCAC); not used for AV by the EBO SE firmware |
+| `tutk::av` | Plaintext AV login, `IOCtrl` commands, stream-start sequence, H.265 + G.711 frame reassembly, AV acknowledgements |
+| `tutk::rdt` | RDT packet layer used for `MAVLink` control/status |
+| `ebo::mavlink` | Motor, parameter, dock and battery messages |
+| `ebo::discover` | Local credential discovery: UDP 9989 announcement + `MAVLink` `UID_REQUEST` over TCP 9990 |
+| `ebo::start_token` | Optional `0x9930` JWT wrapper (AES-256-CFB, static key from the ROLA app) |
+
+## Credentials and static strings
+
+The client needs a 20-character TUTK **UID**, an AV **token**, and an AV
+**identity/account**. Supply them in `ebo.toml` or as `EBO_*` environment
+variables.
+
+Some protocol values are static strings rather than per-device secrets:
+
+* **`auth_key`** is a static string from the ROLA app (`3C7VTIGz`). The built-in
+  default is used when the setting is omitted, so no feature is lost by leaving
+  it out. It is required for IOTC discovery and session setup; a wrong value
+  prevents connection.
+* **`0x9930` AES key** is a static string from the ROLA app. It is built into
+  the client and is only used to wrap a JWT supplied in `start_token`; it needs
+  no configuration.
+* **TUTK datagram transform key** is a static string from the TUTK protocol. It
+  is built in and always required for IOTC traffic.
+
+The `0x9930` AES key and datagram transform key have no configuration fields
+and are always available, so they cannot be missing. Omitting `auth_key` uses
+the built-in value; no feature is lost.
+
+No license key is used.
+
+### Optional `0x9930` authorization
+
+Some firmware may require the `0x9930` authorization message. Supply either a
+ready-made 1016-byte blob or a JWT:
+
+```toml
+start_token_blob = "/path/to/ioctl9930.bin"  # used verbatim
+# or
+start_token = "eyJhbGciOiJIUzI1NiIs..."
+```
+
+There is no automatic search for a blob; only the configured path is used.
+If the configured blob cannot be read or is not 1016 bytes, the client logs a
+warning and continues as if it were absent. The same applies to a malformed
+`start_token` JWT.
+
+When neither option provides a usable payload, the client logs
+`no 0x9930 blob found; connecting without it` and skips that message. On
+firmware that enforces `0x9930`, **video and audio may fail to start**;
+discovery, battery/status, and control still work. The firmware validated for
+this project streams video and audio with or without the blob.
+
+## Build
+
+```bash
+cargo build --release
+# binary: target/release/ebo
+```
+
+Rust 1.85 or newer (edition 2024). No system libraries are required.
+
+```bash
+cargo test
+cargo clippy --all-targets   # pedantic-clean; no crate-wide lint exemptions
+```
+
+## Configure
+
+### Option A: TOML file
+
+```bash
+cp ebo.toml.example ebo.toml
+$EDITOR ebo.toml
+```
+
+`ebo.toml` in the current directory is loaded automatically; `--config PATH`
+selects another file. See `ebo.toml.example` for the full field reference and
+the features affected by each optional value. In short:
+
+| Setting | Effect when missing or wrong |
+|---------|------------------------------|
+| `uid`, `token`, `identity` | Required. Missing values cause a startup error; nothing works. |
+| `auth_key` | Uses the built-in static string from the ROLA app; no feature is lost. A wrong override prevents discovery and session setup. |
+| `robot_ip` | Falls back to broadcast, ARP and subnet sweep; the high-port scan is unavailable, so the robot may not be found. |
+| `robot_port` | The client scans the robot's high UDP ports. A wrong value prevents connection. |
+| `start_token`, `start_token_blob` | The `0x9930` message is skipped. On firmware requiring it, video/audio may not start; status and control work. |
+| `user_id` | `ebo discover` may fail, and a JWT without a `u_id` claim cannot be wrapped. |
+| `psk_identity_prefix` | The DTLS path uses `AUTHTKN_`; the EBO SE plaintext-AV path does not use it. |
+
+### Option B: environment variables
+
+The same values can be provided as `EBO_UID`, `EBO_TOKEN`, `EBO_IDENTITY`,
+`EBO_AUTH_KEY`, `EBO_ROBOT_IP`, `EBO_ROBOT_PORT`, `EBO_START_TOKEN`,
+`EBO_START_TOKEN_BLOB`, and `EBO_USER_ID`. `--env-file PATH` loads a `.env`
+file.
+
+### Option C: local credential discovery
+
+If the robot exposes its local provisioning service:
+
+```bash
+./target/release/ebo discover --user-id 350956 --save ebo.toml
+# or, if you already know the IP:
+./target/release/ebo discover --ip 192.168.1.50 --user-id 350956 --save ebo.toml
+```
+
+`--user-id` is your numeric Enabot account id (not a secret). The generated
+`ebo.toml` contains the UID, token and account, and is written with mode `0600`.
+
+## Usage
+
+```bash
+# Connection + battery check
+ebo status
+
+# Drive
+ebo move forward --speed 0.5 --duration-ms 600
+ebo move left
+ebo move stop
+
+# Actions
+ebo action dock
+ebo action undock
+ebo action eyes-on
+ebo action night-off
+ebo action patrol-on
+ebo action sleep
+
+# Raw MAVLink (hex) over RDT, for debugging
+ebo raw-mavlink fe0c000000...
+
+# Video: raw H.265 Annex-B on stdout, commands on stdin
+ebo stream > /tmp/ebo.h265
+```
+
+`ebo stream` accepts these stdin commands while running:
+
+```
+move <forward> <turn> [milliseconds]
+action <name>
+stop
+quit
+```
+
+Only one client can use the robot at a time. Stop any other TUTK client before
+running `ebo`; otherwise the robot keeps the existing session and the new login
+or stream hangs.
+
+The EBO chooses a high IOTC UDP port at boot and does not reliably answer the
+classic port 32761. When `robot_ip` is set, `ebo` retries discovery and scans
+the high UDP range for the current responder, so no manual wake or external
+service is needed. Set `robot_port` if you know the port or want to skip the
+scan; otherwise the first connection takes roughly 10-20 seconds while the scan
+and retries complete.
+
+Pipe the raw stream to any HEVC-aware consumer:
+
+```bash
+ebo stream --quiet | ffmpeg -f hevc -i - -c copy -f rtsp rtsp://127.0.0.1:8554/ebo
+```
+
+Audio (listen-only, G.711) is discarded unless `--audio-out FILE` is given,
+which writes `[codec:u8][flags:u8][len:u16 LE][payload]` records.
+
+## Implementation choices
+
+Established crates are used everywhere they fit: `clap` for the CLI and the
+interactive `stream` command grammar, `dotenvy` for `.env` files, `serde`/`toml`
+for configuration, `tokio` for async I/O, `tracing` for diagnostics, and
+RustCrypto for AES-CFB, ChaCha20-Poly1305, SHA-256, HMAC and X25519. Randomness
+comes from `getrandom`.
+
+A few pieces are implemented here rather than pulled from a crate:
+
+* **DTLS.** No maintained Rust DTLS crate supports the ECDHE-PSK-ChaCha20-Poly1305
+  handshake over TUTK's IOTC transport. The implementation is checked against
+  OpenSSL's independent DTLS 1.2 server (`tests/dtls_openssl.rs`), but the EBO
+  SE firmware sends AV in plaintext after a DTLS `ClientHello` probe.
+* **TUTK IOTC/AV/RDT.** These are closed protocols with no Rust implementation;
+  the public go2rtc client is a protocol reference.
+* **The EBO `MAVLink` dialect.** It is a private dialect (messages 16/17, 200,
+  202, 207, 229). A general `mavlink` crate would need a generated dialect for
+  six small messages; the local builders are validated against known frames.
+
+## Protocol notes
+
+* **IOTC**: UDP discovery and session setup. The client sends `0x0601`
+  discovery, accepts a `0x0602` response (or completes the
+  `0x0401`/`0x0402`/`0x0404` session handshake directly on the robot's media
+  port), then exchanges `0x0407`/`0x0408` data packets. Header byte 15 selects
+  DTLS (`1`) or plaintext AV/RDT (`0`); the EBO SE uses `0`. Datagrams use
+  TUTK's fixed `Charlie is the designer of P2P!!` transform (public
+  obfuscation, not encryption). Broadcast is often filtered, so the client also
+  tries ARP, a unicast sweep of the local `/24`, and a high-port scan when
+  `robot_ip` is set.
+* **AV**: a DTLS `ClientHello` probe, then a 570/572-byte plaintext login whose
+  token field is `SHA-256(token)` at offset 281. An `IOCtrl` sequence of
+  `0x9930`/`0x32a`/`0x1ff`/`0x9936`/`0x300` starts the stream. Media chunks use
+  a short or long header selected by flag bit 3 and carry a 16-bit sequence
+  number; video chunks carry 848x480 HEVC, audio is G.711. The client strips the
+  16-byte per-frame trailer, returns Annex-B video, and waits for the next
+  keyframe after a sequence gap.
+* **RDT**: 20-byte header with wire magic `5a 97 c2 f1` on IOTC channel 1.
+  Server data is type `0x02`, client data/ack type `0x46`, heartbeat `0x01`.
+  `MAVLink` frames are carried as RDT data; battery/status works this way.
+
+## Validation status
+
+Verified against a real EBO SE (the robot at `192.168.1.98` on this LAN):
+
+* automatic high-port discovery and session setup (the robot moved from UDP
+  port 47340 to 39418 between boots; the scan found the new port);
+* plaintext AV login and the full `0x9930`/`0x32a`/`0x1ff`/`0x9936`/`0x300`
+  start sequence, both with a configured `0x9930` blob and without one (video,
+  audio, and battery status worked either way on this unit);
+* 848x480 HEVC video, decoded cleanly with `ffmpeg` (350-500 frames per run,
+  zero decoder errors); incomplete chunks are dropped and the client
+  resynchronizes on the next keyframe;
+* G.711 audio output and interactive `move`/`action`/`stop` commands while
+  streaming;
+* RDT battery/status and successful `stop` / `eyes-on` actions.
+
+Verified locally, without a robot:
+
+* IOTC obfuscation against vectors from the public go2rtc implementation
+  (`tests` in `transcode.rs`);
+* IOTC discovery/session/data framing against a mock robot (`tests/iotc_mock.rs`);
+* DTLS 1.2 ECDHE-PSK handshake and application-data records in both directions
+  against OpenSSL's `s_server` (`tests/dtls_openssl.rs`);
+* `MAVLink` motor/parameter/command frames against known reference frames;
+* AV short/long chunk-header parsing and frame-info validation;
+* the `0x9930` wrapper against a known payload layout.
+
+Not yet exercised on hardware: credential discovery over UDP 9989/TCP 9990,
+and the DTLS AV path (this firmware uses plaintext AV). Run with
+`RUST_LOG=debug` (or `RUST_LOG=trace` for packet-level logs).
+
+## Limitations
+
+* **LAN only.** No TUTK master server, relay, NAT traversal, cloud account or
+  remote access.
+* One client session at a time.
+* The robot must be reachable on the same subnet. Set `robot_ip` to enable the
+  high-port scan; without it, only the classic discovery ports and subnet
+  sweep are used.
+* Some firmware may require the optional `0x9930` blob; without it media may
+  not start while discovery, status, and control continue to work.
+* Stop any other TUTK client first: the robot accepts one AV session at a time,
+  and a second login can appear to hang.
+
+## Legal
+
+This is an independent interoperability project, not affiliated with or
+endorsed by Enabot or ThroughTek. *Enabot*, *EBO*, *ROLA*, *TUTK* and *Kalay*
+are trademarks of their respective owners. You must use it only with hardware
+you own and are authorized to access, and comply with your local laws and the
+vendors' terms. No vendor SDK, firmware or app code is included or
+redistributed. The static interoperability strings are documented above.
+
+Copyright (C) 2026 ebo-rs contributors. Licensed under the GNU General Public License,
+version 3 or later, see [LICENSE](LICENSE).

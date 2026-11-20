@@ -1,0 +1,49 @@
+# Required: 20-character TUTK UID. Without it the robot cannot be discovered
+# or addressed.
+uid = "0123456789ABCDEFGHIJ"
+
+# Required: TUTK AV token/password. Without it AV login fails, so video,
+# audio, status, and control are unavailable.
+token = "replace-with-the-robot-token"
+
+# Required: AV account/identity (usually the robot's TUTK token id / UUID).
+# Without it AV login fails.
+identity = "00000000-0000-0000-0000-000000000000"
+
+# IOTC discovery/auth key: static string from the ROLA app. The built-in
+# default is used when this is omitted, so no feature is lost by leaving it
+# out. A wrong value prevents discovery and session setup.
+auth_key = "3C7VTIGz"
+
+# Optional: DTLS PSK identity prefix. Defaults to AUTHTKN_; some newer
+# peer-DTLS modes use AUTHTKN2. The EBO SE plaintext-AV path does not use it.
+# psk_identity_prefix = "AUTHTKN_"
+
+# Optional but recommended: robot LAN address. Without it, discovery uses
+# broadcast, ARP and a subnet sweep; the high-port scan that finds the robot's
+# current IOTC port is only available when this address is set.
+# robot_ip = "192.168.1.50"
+
+# Optional: robot IOTC UDP port. The firmware picks a high port at boot; when
+# robot_ip is set, the client scans for it automatically. Set this to skip the
+# scan. A wrong port prevents connection.
+# robot_port = 39418
+
+# Optional: Enabot numeric user id. Needed by `ebo discover` and when a JWT
+# does not contain a usable u_id claim for the optional 0x9930 payload.
+# user_id = "350956"
+
+# Optional: cloud user-auth JWT for the 0x9930 authorization message. The
+# client wraps it with a static key from the ROLA app; it is never sent
+# anywhere else. If both start_token and start_token_blob are absent, the
+# 0x9930 message is skipped. On firmware that requires that message, video and
+# audio may fail to start; discovery, status, and control still work. The
+# firmware validated for this project streams without it.
+# start_token = "eyJhbGciOiJIUzI1NiIs..."
+
+# Optional: ready-made 1016-byte 0x9930 payload, used verbatim and taking
+# precedence over start_token. If the path is unreadable or the file is not
+# 1016 bytes, a warning is logged and it is treated as absent. Feature impact
+# is then the same as start_token: if your firmware requires 0x9930, media may
+# be unavailable while status and control continue to work.
+# start_token_blob = "/path/to/ioctl9930.bin"

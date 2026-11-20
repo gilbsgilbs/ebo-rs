@@ -1,0 +1,7 @@
+/target
+/ebo.toml
+*.h265
+*.h264
+*.g711
+
+.env
