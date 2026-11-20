@@ -11,7 +11,7 @@ external SDK is required at runtime.
 | `tutk::iotc` | LAN discovery (`0x0601`/`0x0401`), session setup, datagram transform, data/keepalive framing; broadcast, ARP, `/24` unicast sweep, and high-port scan |
 | `tutk::av` | Plaintext AV login, `IOCtrl` commands, stream-start sequence, H.265 + G.711 frame reassembly, AV acknowledgements |
 | `tutk::rdt` | RDT packet layer used for `MAVLink` control/status |
-| `ebo::mavlink` | Motor, parameter, dock and battery messages |
+| `ebo::mavlink` | `MAVLink` v1/v2 frame scanning, plus the EBO's motor, parameter, dock, battery and credential messages |
 | `ebo::discover` | Local credential discovery: UDP 9989 announcement + `MAVLink` `UID_REQUEST` over TCP 9990 |
 | `ebo::start_token` | Optional `0x9930` JWT wrapper (AES-256-CFB, static key from the ROLA app) |
 
@@ -147,9 +147,18 @@ stop
 quit
 ```
 
-Only one client can use the robot at a time. Stop any other TUTK client before
-running `ebo`; otherwise the robot keeps the existing session and the new login
-or stream hangs.
+Only one client can use the robot at a time, and the robot keeps a session for a
+while after a client disappears. Stop any other TUTK client before running
+`ebo`; otherwise the new login or stream hangs.
+
+`ebo` releases its session on exit, but the robot still reserves its video
+encoder for a while afterwards. Measured on the validated unit: reconnecting
+every ~12 seconds gives video for about two sessions, after which a session
+still logs in and carries audio and battery status but no video, and recovers
+after roughly a minute idle. The client re-sends the stream-start sequence and
+then says so explicitly rather than streaming silence. If you need continuous
+use, hold one session open with `ebo stream` and send commands on its stdin
+instead of reconnecting for each command.
 
 The EBO chooses a high IOTC UDP port at boot and does not reliably answer the
 classic port 32761. When `robot_ip` is set, `ebo` retries discovery and scans
@@ -196,7 +205,9 @@ A few pieces are implemented here rather than pulled from a crate:
   random; the firmware answers with a debug string rather than a handshake, so
   no DTLS session is ever established), then a 570/572-byte plaintext login whose
   token field is `SHA-256(token)` at offset 281. An `IOCtrl` sequence of
-  `0x9930`/`0x32a`/`0x1ff`/`0x9936`/`0x300` starts the stream. Media chunks use
+  `0x9930`/`0x32a`/`0x1ff`/`0x9936`/`0x300` starts the stream; it is
+  unacknowledged, so the client re-sends it if no video arrives within three
+  seconds, and `0x2ff`/`0x301` stop the streams on exit. Media chunks use
   a short or long header selected by flag bit 3 and carry a 16-bit sequence
   number; video chunks carry 848x480 HEVC, audio is G.711. The client strips the
   16-byte per-frame trailer, returns Annex-B video, and waits for the next
@@ -214,11 +225,11 @@ Verified against a real EBO SE (the robot at `192.168.1.98` on this LAN):
 * plaintext AV login and the full `0x32a`/`0x1ff`/`0x9936`/`0x300` start
   sequence with no `start_token` configured, i.e. without the `0x9930` message
   (video, audio and battery status all work without it on this unit);
-* 848x480 HEVC video, decoded cleanly with `ffmpeg` (350-500 frames per run,
-  zero decoder errors); incomplete chunks are dropped and the client
+* 848x480 HEVC video, decoded cleanly with `ffmpeg` (345 frames in a 16-second
+  run, zero decoder errors); incomplete chunks are dropped and the client
   resynchronizes on the next keyframe;
 * G.711 audio output and interactive `move`/`action`/`stop` commands while
-  streaming;
+  streaming, with media continuing to flow during a timed move;
 * RDT battery/status and successful `stop` / `eyes-on` actions.
 
 Verified locally, without a robot:

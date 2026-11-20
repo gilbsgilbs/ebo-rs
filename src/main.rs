@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use ebo_rs::config::Config;
 use ebo_rs::ebo::discover;
 use ebo_rs::robot::{Action, Command, Event, Robot};
+use ebo_rs::ebo::mavlink::Status;
 use ebo_rs::tutk::av::Media;
 
 #[derive(Debug, Parser)]
@@ -195,13 +196,23 @@ async fn main() -> Result<()> {
 
     let cfg = Config::load(config_path)?;
     tracing::info!("connecting: {}", cfg.summary());
-    let (robot, commands) = Robot::connect(&cfg).await?;
+    let (mut robot, commands) = Robot::connect(&cfg).await?;
 
-    match task {
-        Task::Status => status_cmd(robot).await,
-        Task::Run(cmd) => run_one_command(robot, commands, cmd).await,
-        Task::Stream { audio_out, quiet } => stream_cmd(robot, commands, audio_out, quiet).await,
+    let result = match task {
+        Task::Status => status_cmd(&mut robot).await,
+        Task::Run(cmd) => run_one_command(&mut robot, &commands, cmd).await,
+        Task::Stream { audio_out, quiet } => {
+            stream_cmd(&mut robot, &commands, audio_out, quiet).await
+        }
+    };
+
+    // Release the robot's session even when the command failed: it serves one
+    // at a time, and a session it still believes is live costs the next run its
+    // video.
+    if let Err(error) = robot.shutdown().await {
+        tracing::warn!(%error, "could not release the robot session cleanly");
     }
+    result
 }
 
 async fn discover_cmd(
@@ -221,30 +232,31 @@ async fn discover_cmd(
     };
 
     let found = discover::query_uid(ip, &user_id).await?;
-    let identity = if found.token_id.is_empty() {
+    let report = found.report;
+    let identity = if report.token_id.is_empty() {
         user_id.clone()
     } else {
-        found.token_id.clone()
+        report.token_id.clone()
     };
     println!("robot    : {}", found.ip);
-    println!("uid      : {}", found.uid);
-    println!("token    : {} chars", found.token.len());
+    println!("uid      : {}", report.uid);
+    println!("token    : {} chars", report.token.len());
     println!(
         "token id : {}",
-        if found.token_id.is_empty() {
+        if report.token_id.is_empty() {
             "(none)"
         } else {
-            &found.token_id
+            &report.token_id
         }
     );
     println!("account  : {identity}");
-    println!("privilege: {}", found.privilege);
+    println!("privilege: {}", report.privilege);
 
     if let Some(path) = save {
         // Keep every other setting the config file already had.
         let cfg = Config {
-            uid: found.uid,
-            token: found.token,
+            uid: report.uid,
+            token: report.token,
             identity,
             robot_ip: Some(found.ip),
             user_id: Some(user_id),
@@ -256,7 +268,7 @@ async fn discover_cmd(
     Ok(())
 }
 
-async fn status_cmd(mut robot: Robot) -> Result<()> {
+async fn status_cmd(robot: &mut Robot) -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -265,7 +277,7 @@ async fn status_cmd(mut robot: Robot) -> Result<()> {
             return Ok(());
         }
         match tokio::time::timeout(left, robot.next_event()).await {
-            Ok(Ok(Event::Battery(b))) => {
+            Ok(Ok(Event::Status(Status::Battery(b)))) => {
                 println!("battery: {}% charge={}", b.percent, b.charge);
                 return Ok(());
             }
@@ -280,8 +292,8 @@ async fn status_cmd(mut robot: Robot) -> Result<()> {
 }
 
 async fn run_one_command(
-    mut robot: Robot,
-    commands: mpsc::Sender<Command>,
+    robot: &mut Robot,
+    commands: &mpsc::Sender<Command>,
     cmd: Command,
 ) -> Result<()> {
     commands.send(cmd).await.context("send command")?;
@@ -301,8 +313,8 @@ async fn run_one_command(
 }
 
 async fn stream_cmd(
-    mut robot: Robot,
-    commands: mpsc::Sender<Command>,
+    robot: &mut Robot,
+    commands: &mpsc::Sender<Command>,
     audio_out: Option<PathBuf>,
     quiet: bool,
 ) -> Result<()> {
@@ -359,7 +371,7 @@ async fn stream_cmd(
                         f.write_all(&data).await?;
                     }
                 }
-                Event::Battery(b) => tracing::info!("battery {}% charge={}", b.percent, b.charge),
+                Event::Status(Status::Battery(b)) => tracing::info!("battery {}% charge={}", b.percent, b.charge),
                 Event::Quit => break,
                 Event::CommandDone => {}
             }

@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -155,12 +155,23 @@ impl IotcSender {
     }
 
     async fn send_data_flag(&self, channel: u8, payload: &[u8], flag: u8) -> Result<()> {
+        // The packet's body-size field is 16 bits, so an over-long payload is a
+        // caller error rather than a panic. `ebo raw-mavlink` takes its bytes
+        // straight from the command line.
+        let body_size = u16::try_from(DATA_BODY_OVERHEAD + payload.len()).with_context(|| {
+            format!(
+                "IOTC payload is {} bytes; one packet carries at most {}",
+                payload.len(),
+                usize::from(u16::MAX) - DATA_BODY_OVERHEAD
+            )
+        })?;
         let pkt = msg_tx_data(
             self.sid,
             self.seq.fetch_add(1, Ordering::Relaxed),
             channel,
             payload,
             flag,
+            body_size,
         );
         let wire = transcode_blob(&pkt);
         let remote = *self
@@ -649,16 +660,21 @@ fn msg_session(uid: &str, sid: [u8; 8], cmd: u16) -> Vec<u8> {
     b
 }
 
-/// IOTC data packet carrying a DTLS record or RDT payload.
-fn msg_tx_data(sid: [u8; 8], seq: u16, channel: u8, payload: &[u8], flag: u8) -> Vec<u8> {
-    let body_size = 12 + payload.len();
-    let mut b = vec![0u8; 16 + body_size];
+/// Bytes a data packet's body adds on top of the payload.
+const DATA_BODY_OVERHEAD: usize = 12;
+
+/// IOTC data packet carrying a `ClientHello` probe, AV data or an RDT payload.
+fn msg_tx_data(
+    sid: [u8; 8],
+    seq: u16,
+    channel: u8,
+    payload: &[u8],
+    flag: u8,
+    body_size: u16,
+) -> Vec<u8> {
+    let mut b = vec![0u8; 16 + usize::from(body_size)];
     b[..4].copy_from_slice(&[0x04, 0x02, 0x1e, 0x0b]);
-    put16(
-        &mut b,
-        4,
-        u16::try_from(body_size).expect("IOTC packet fits in u16"),
-    );
+    put16(&mut b, 4, body_size);
     put16(&mut b, 6, seq);
     put16(&mut b, 8, CMD_DATA_TX);
     put16(&mut b, 10, 0x0021);
@@ -706,7 +722,7 @@ mod tests {
 
     #[test]
     fn tx_data_shape() {
-        let p = msg_tx_data([9; 8], 7, 0, &[0xaa, 0xbb], 0);
+        let p = msg_tx_data([9; 8], 7, 0, &[0xaa, 0xbb], 0, 14);
         assert_eq!(p.len(), 16 + 12 + 2);
         assert_eq!(u16::from_le_bytes([p[4], p[5]]), 14);
         assert_eq!(u16::from_le_bytes([p[6], p[7]]), 7);

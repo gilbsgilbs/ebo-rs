@@ -13,7 +13,7 @@
 //! `IOTC_Session_Channel_ON` only flips a local flag, so opening the
 //! channel is just a matter of using IOTC channel 1.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tokio::time::{Duration, timeout};
 
 use super::iotc::{CHANNEL_RDT, IotcReceiver, IotcSender};
@@ -36,16 +36,12 @@ pub struct RdtChannel {
     peer_id: u8,
 }
 
-fn make_header(kind: u8, len: usize, seq: u64, local_id: u8) -> Vec<u8> {
+fn make_header(kind: u8, len: u16, seq: u64, local_id: u8) -> Vec<u8> {
     let mut header = vec![0u8; HEADER_LEN];
     header[0..4].copy_from_slice(&MAGIC);
     header[4] = kind;
     header[5] = 5;
-    header[6..8].copy_from_slice(
-        &u16::try_from(len)
-            .expect("RDT payload fits in u16")
-            .to_le_bytes(),
-    );
+    header[6..8].copy_from_slice(&len.to_le_bytes());
     header[8..16].copy_from_slice(&seq.to_le_bytes());
     header[17] = local_id;
     header
@@ -69,7 +65,16 @@ impl RdtChannel {
     /// Returns an error if the underlying IOTC write fails.
     pub async fn send(&mut self, payload: &[u8]) -> Result<()> {
         tracing::trace!(len = payload.len(), "RDT data TX");
-        let mut header = self.next_header(TYPE_DATA_TX, payload.len());
+        // The header's length field is 16 bits; `ebo raw-mavlink` hands us
+        // whatever the user typed.
+        let len = u16::try_from(payload.len()).with_context(|| {
+            format!(
+                "RDT payload is {} bytes; the header length field holds at most {}",
+                payload.len(),
+                u16::MAX
+            )
+        })?;
+        let mut header = self.next_header(TYPE_DATA_TX, len);
         header[16] = 1;
         header[17] = self.peer_id;
         let mut packet = header;
@@ -153,7 +158,7 @@ impl RdtChannel {
         self.sender.send_plain(CHANNEL_RDT, &packet).await
     }
 
-    fn next_header(&mut self, kind: u8, len: usize) -> Vec<u8> {
+    fn next_header(&mut self, kind: u8, len: u16) -> Vec<u8> {
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
         make_header(kind, len, seq, self.local_id)

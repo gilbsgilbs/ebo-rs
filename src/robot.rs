@@ -4,13 +4,33 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::sync::mpsc;
-use tokio::time::Instant;
+use tokio::time::{Instant, Interval, MissedTickBehavior, interval};
 
 use crate::config::Config;
 use crate::ebo::mavlink;
 use crate::tutk::av::{AvSession, Media};
 use crate::tutk::iotc::Iotc;
 use crate::tutk::rdt::RdtChannel;
+
+/// How often the event loop does its housekeeping: stepping a timed command,
+/// sending keepalives and retrying the stream start.
+///
+/// One ticker rather than several keeps the number of `select!` branches down.
+/// Every branch that loses the race is a cancelled future, and `next_media` is
+/// only safely cancellable between packets.
+const TICK: Duration = Duration::from_millis(50);
+
+/// The robot stops driving unless motor frames keep arriving, so a timed move
+/// repeats its frame every tick.
+const AV_KEEPALIVE: Duration = Duration::from_secs(10);
+const RDT_KEEPALIVE: Duration = Duration::from_secs(1);
+
+/// `dock` is a repeated command rather than a single one, matching the app.
+const DOCK_FRAMES: u32 = 5;
+const DOCK_EVERY: Duration = Duration::from_millis(150);
+/// `undock` is a short forward pulse.
+const UNDOCK_SPEED: f32 = 0.5;
+const UNDOCK_PULSE: Duration = Duration::from_millis(300);
 
 /// A control command for the robot.
 #[derive(Debug, Clone)]
@@ -94,9 +114,23 @@ impl Action {
 #[derive(Debug, Clone)]
 pub enum Event {
     Media(Media),
-    Battery(mavlink::BatteryStatus),
+    /// A decoded status message from the control channel.
+    Status(mavlink::Status),
     CommandDone,
     Quit,
+}
+
+/// A command that takes time, stepped by the event loop instead of blocking it.
+enum Pending {
+    /// Repeat a motor frame until `until`, then send a zero frame.
+    Motion { forward: f32, turn: f32, until: Instant },
+    /// Send `frame` `left` more times, `every` apart.
+    Repeat {
+        frame: Vec<u8>,
+        left: u32,
+        every: Duration,
+        next: Instant,
+    },
 }
 
 /// A connected robot.
@@ -104,6 +138,8 @@ pub struct Robot {
     av: AvSession,
     rdt: RdtChannel,
     cmd_rx: mpsc::Receiver<Command>,
+    tick: Interval,
+    pending: Option<Pending>,
     last_av_keepalive: Instant,
     last_rdt_keepalive: Instant,
 }
@@ -112,7 +148,7 @@ impl Robot {
     /// Connect to the robot and start the AV and RDT channels.
     ///
     /// # Errors
-    /// Returns an error if the IOTC, DTLS, AV, or RDT setup fails, or if the
+    /// Returns an error if the IOTC, AV, or RDT setup fails, or if the
     /// configuration is invalid.
     pub async fn connect(cfg: &Config) -> Result<(Self, mpsc::Sender<Command>)> {
         let iotc = Iotc::connect(&cfg.uid, &cfg.auth_key, cfg.robot_ip, cfg.robot_port)
@@ -139,7 +175,10 @@ impl Robot {
         .context("AV login/stream start")?;
 
         let mut rdt = RdtChannel::new(sender, rdt_rx);
-        rdt.hello().await.ok();
+        rdt.hello().await.context("RDT hello")?;
+
+        let mut tick = interval(TICK);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
         let now = Instant::now();
@@ -148,6 +187,8 @@ impl Robot {
                 av,
                 rdt,
                 cmd_rx,
+                tick,
+                pending: None,
                 last_av_keepalive: now,
                 last_rdt_keepalive: now,
             },
@@ -155,98 +196,176 @@ impl Robot {
         ))
     }
 
-    /// Wait for the next media/status event, servicing control commands and
-    /// keepalives along the way.
+    /// Wait for the next media/status event, servicing control commands,
+    /// keepalives and timed commands along the way.
     ///
     /// # Errors
     /// Returns an error if the connection is lost or a command cannot be sent.
     pub async fn next_event(&mut self) -> Result<Event> {
         loop {
-            // Send periodic keepalives even when the robot is quiet.
-            self.maybe_keepalive().await?;
-
             tokio::select! {
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
                         Some(Command::Quit) | None => return Ok(Event::Quit),
-                        Some(cmd) => { self.run_command(cmd).await?; return Ok(Event::CommandDone); }
+                        Some(cmd) => if let Some(event) = self.start_command(cmd).await? {
+                            return Ok(event);
+                        }
                     }
                 }
-                media = self.av.next_media() => {
-                    return Ok(Event::Media(media?));
+                _ = self.tick.tick() => {
+                    if let Some(event) = self.housekeeping().await? {
+                        return Ok(event);
+                    }
                 }
+                media = self.av.next_media() => return Ok(Event::Media(media?)),
                 status = self.rdt.recv(Duration::from_millis(500)) => {
-                    if let Some(payload) = status? {
-                        if let Some(b) = mavlink::parse_battery(&payload) {
-                            self.last_rdt_keepalive = Instant::now();
-                            return Ok(Event::Battery(b));
-                        }
+                    if let Some(payload) = status?
+                        && let Some(event) = decode_status(&payload)
+                    {
+                        return Ok(event);
                     }
                 }
             }
         }
     }
 
-    async fn maybe_keepalive(&mut self) -> Result<()> {
-        let now = Instant::now();
-        if now.duration_since(self.last_av_keepalive) >= Duration::from_secs(10) {
-            self.av.send_io(0x1ff, &[0u8; 8]).await?;
-            self.last_av_keepalive = now;
-        }
-        if now.duration_since(self.last_rdt_keepalive) >= Duration::from_secs(1) {
-            self.rdt.hello().await.ok();
-            self.last_rdt_keepalive = now;
-        }
-        Ok(())
+    /// Stop the streams, zero the motors and release the robot's session.
+    ///
+    /// Call this before dropping the robot. The robot serves one session at a
+    /// time and does not notice a client that simply stops talking: stale
+    /// sessions accumulate and it stops serving video after a few reconnects.
+    /// It also guarantees the motors are stopped even if a timed move was
+    /// interrupted.
+    ///
+    /// # Errors
+    /// Returns an error if the shutdown packets cannot be sent.
+    pub async fn shutdown(&mut self) -> Result<()> {
+        self.pending = None;
+        self.rdt.send(&mavlink::motor_frame(0.0, 0.0)).await?;
+        self.av.stop().await
     }
 
-    async fn run_command(&mut self, cmd: Command) -> Result<()> {
+    /// Step whatever is due: a timed command, the keepalives, a stream-start
+    /// retry. Returns an event when a timed command finishes.
+    async fn housekeeping(&mut self) -> Result<Option<Event>> {
+        let now = Instant::now();
+        if now.duration_since(self.last_av_keepalive) >= AV_KEEPALIVE {
+            self.last_av_keepalive = now;
+            self.av.keepalive().await?;
+        }
+        if now.duration_since(self.last_rdt_keepalive) >= RDT_KEEPALIVE {
+            self.last_rdt_keepalive = now;
+            self.rdt.hello().await?;
+        }
+        self.av.resend_start_if_no_video().await?;
+        self.step_pending(now).await
+    }
+
+    async fn step_pending(&mut self, now: Instant) -> Result<Option<Event>> {
+        let Some(pending) = self.pending.as_mut() else {
+            return Ok(None);
+        };
+        let (frame, done) = match pending {
+            Pending::Motion {
+                forward,
+                turn,
+                until,
+            } => {
+                if now >= *until {
+                    (mavlink::motor_frame(0.0, 0.0), true)
+                } else {
+                    (mavlink::motor_frame(*forward, *turn), false)
+                }
+            }
+            Pending::Repeat {
+                frame,
+                left,
+                every,
+                next,
+            } => {
+                if now < *next {
+                    return Ok(None);
+                }
+                *left -= 1;
+                *next = now + *every;
+                (frame.clone(), *left == 0)
+            }
+        };
+        if done {
+            self.pending = None;
+        }
+        self.rdt.send(&frame).await?;
+        Ok(done.then_some(Event::CommandDone))
+    }
+
+    /// Begin a command. Returns `Some(Event::CommandDone)` for commands that
+    /// finish immediately, and `None` for timed ones, which report through
+    /// [`Robot::step_pending`] once they are done.
+    async fn start_command(&mut self, cmd: Command) -> Result<Option<Event>> {
+        let now = Instant::now();
         match cmd {
-            Command::Stop => self.rdt.send(&mavlink::motor_frame(0.0, 0.0)).await?,
+            Command::Quit => return Ok(Some(Event::Quit)),
+            Command::Stop => {
+                self.pending = None;
+                self.rdt.send(&mavlink::motor_frame(0.0, 0.0)).await?;
+            }
             Command::RawMavlink(bytes) => self.rdt.send(&bytes).await?,
             Command::Move {
                 forward,
                 turn,
                 duration_ms,
             } => {
-                let steps = (duration_ms / 50).max(1);
-                for _ in 0..steps {
-                    self.rdt.send(&mavlink::motor_frame(forward, turn)).await?;
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                self.rdt.send(&mavlink::motor_frame(0.0, 0.0)).await?;
+                self.pending = Some(Pending::Motion {
+                    forward,
+                    turn,
+                    until: now + Duration::from_millis(duration_ms),
+                });
+                return Ok(None);
             }
-            Command::Action(action) => self.run_action(action).await?,
-            Command::Quit => {}
-        }
-        Ok(())
-    }
-
-    async fn run_action(&mut self, action: Action) -> Result<()> {
-        match action {
-            Action::Dock => {
-                for _ in 0..5 {
-                    self.rdt
-                        .send(&mavlink::command_frame(mavlink::CMD_DOCK))
-                        .await?;
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                }
+            Command::Action(Action::Undock) => {
+                self.pending = Some(Pending::Motion {
+                    forward: UNDOCK_SPEED,
+                    turn: 0.0,
+                    until: now + UNDOCK_PULSE,
+                });
+                return Ok(None);
             }
-            Action::Undock => {
-                for _ in 0..6 {
-                    self.rdt.send(&mavlink::motor_frame(0.5, 0.0)).await?;
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                self.rdt.send(&mavlink::motor_frame(0.0, 0.0)).await?;
+            Command::Action(Action::Dock) => {
+                self.pending = Some(Pending::Repeat {
+                    frame: mavlink::command_frame(mavlink::CMD_DOCK),
+                    left: DOCK_FRAMES,
+                    every: DOCK_EVERY,
+                    next: now,
+                });
+                return Ok(None);
             }
-            other => {
-                if let Some((group, key, value)) = other.param() {
+            Command::Action(action) => {
+                if let Some((group, key, value)) = action.param() {
                     self.rdt
                         .send(&mavlink::param_set_frame(group, key, value))
                         .await?;
                 }
             }
         }
-        Ok(())
+        Ok(Some(Event::CommandDone))
     }
+}
+
+/// Decode the first status message in an RDT payload.
+///
+/// Frames this client does not understand are logged rather than dropped
+/// without trace: the robot sends more of its dialect than is decoded here, and
+/// `RUST_LOG=debug` is how the next sensor gets identified.
+fn decode_status(payload: &[u8]) -> Option<Event> {
+    for frame in mavlink::frames(payload) {
+        if let Some(status) = mavlink::Status::decode(&frame) {
+            return Some(Event::Status(status));
+        }
+        tracing::debug!(
+            msgid = frame.msgid,
+            len = frame.payload.len(),
+            "unhandled MAVLink message"
+        );
+    }
+    None
 }

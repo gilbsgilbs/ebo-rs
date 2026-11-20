@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use sha2::{Digest, Sha256};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use super::iotc::{IotcReceiver, IotcSender};
 
@@ -112,6 +112,25 @@ pub async fn send_client_hello_probe(sender: &IotcSender) -> Result<()> {
 const CHANNEL_AUDIO: u8 = 0x03;
 const CHANNEL_VIDEO: u8 = 0x05;
 
+/// `IOTYPE_USER_IPCAM_START`, also used as the AV keepalive.
+const IOTYPE_IPCAM_START: u32 = 0x1ff;
+/// `IOTYPE_USER_IPCAM_STOP`.
+const IOTYPE_IPCAM_STOP: u32 = 0x2ff;
+/// `IOTYPE_USER_IPCAM_AUDIOSTART` (listen-only).
+const IOTYPE_AUDIO_START: u32 = 0x300;
+/// `IOTYPE_USER_IPCAM_AUDIOSTOP`.
+const IOTYPE_AUDIO_STOP: u32 = 0x301;
+/// EBO user-auth token message; see [`crate::ebo::start_token`].
+const IOTYPE_EBO_USER_AUTH: u32 = 0x9930;
+/// EBO stream-start messages, observed in the ROLA app's start sequence.
+const IOTYPE_EBO_STREAM_SETUP: u32 = 0x32a;
+const IOTYPE_EBO_STREAM_GO: u32 = 0x9936;
+
+/// How long to wait for the first video frame before re-sending the
+/// stream-start sequence, and how many times to try.
+const START_RETRY_AFTER: Duration = Duration::from_secs(3);
+const START_ATTEMPTS: u32 = 4;
+
 struct MediaChunk<'a> {
     kind: u8,
     seq: u16,
@@ -167,16 +186,15 @@ pub struct AvSession {
     seq_recv_pkt0: u16,
     seq_recv_pkt1: u16,
     seq_recv_cmd2: u16,
-    video: Vec<u8>,
-    /// True while chunks of a video frame are being assembled.
-    video_active: bool,
-    /// Whether the frame being assembled is a keyframe.
-    video_keyframe: bool,
-    /// Expected sequence number of the next chunk of the current frame.
-    video_seq: u16,
-    /// True after a complete keyframe has been assembled. P-frames are only
-    /// emitted while this holds; after packet loss we wait for a new keyframe.
-    have_keyframe: bool,
+    video: VideoAssembler,
+    /// The optional `0x9930` payload, kept so the start sequence can be
+    /// re-sent verbatim.
+    start_token: Option<Vec<u8>>,
+    start_sent_at: Instant,
+    start_attempts: u32,
+    video_frames: u64,
+    /// Set once the "no video" warning has been emitted, so it is said once.
+    reported_no_video: bool,
 }
 
 impl AvSession {
@@ -207,14 +225,72 @@ impl AvSession {
             seq_recv_pkt0: 0xffff,
             seq_recv_pkt1: 0xffff,
             seq_recv_cmd2: 1,
-            video: Vec::new(),
-            video_active: false,
-            video_keyframe: false,
-            video_seq: 0,
-            have_keyframe: false,
+            video: VideoAssembler::default(),
+            start_token: start_token.map(<[u8]>::to_vec),
+            start_sent_at: Instant::now(),
+            start_attempts: 0,
+            video_frames: 0,
+            reported_no_video: false,
         };
-        session.send_start_sequence(start_token).await?;
+        session.send_start_sequence().await?;
         Ok(session)
+    }
+
+    /// Re-send the stream-start sequence when no video has arrived yet.
+    ///
+    /// The sequence is five unacknowledged `IOCtrl` messages over UDP: losing
+    /// one silently costs the whole session its video, while audio and status
+    /// keep working, so a client that only sends it once is relying on luck.
+    ///
+    /// # Errors
+    /// Returns an error if the IOTC packets cannot be sent.
+    pub async fn resend_start_if_no_video(&mut self) -> Result<()> {
+        if self.video_frames > 0 || self.start_sent_at.elapsed() < START_RETRY_AFTER {
+            return Ok(());
+        }
+        if self.start_attempts >= START_ATTEMPTS {
+            // Say so once. Otherwise this looks like a working session that
+            // happens to carry no picture.
+            if !self.reported_no_video {
+                self.reported_no_video = true;
+                tracing::warn!(
+                    attempts = self.start_attempts,
+                    "the robot accepted the session and is sending audio and status, but no \
+                     video after {START_ATTEMPTS} stream-start attempts. It serves one session \
+                     at a time and keeps a video encoder reserved for a while after a client \
+                     disappears, so this usually clears after roughly a minute idle; hold one \
+                     session open instead of reconnecting for each command"
+                );
+            }
+            return Ok(());
+        }
+        tracing::warn!(
+            attempt = self.start_attempts + 1,
+            "no video yet; re-sending the stream-start sequence"
+        );
+        self.send_start_sequence().await
+    }
+
+    /// Stop the streams and release the robot's session.
+    ///
+    /// The robot serves one session at a time and does not notice a client that
+    /// simply stops talking, so without this stale sessions accumulate and it
+    /// stops serving video after a few reconnects.
+    ///
+    /// # Errors
+    /// Returns an error if the IOTC packets cannot be sent.
+    pub async fn stop(&mut self) -> Result<()> {
+        self.send_io(IOTYPE_AUDIO_STOP, &[0u8; 8]).await?;
+        self.send_io(IOTYPE_IPCAM_STOP, &[0u8; 8]).await?;
+        Ok(())
+    }
+
+    /// Send the periodic AV keepalive.
+    ///
+    /// # Errors
+    /// Returns an error if the IOTC packet cannot be sent.
+    pub async fn keepalive(&mut self) -> Result<()> {
+        self.send_io(IOTYPE_IPCAM_START, &[0u8; 8]).await
     }
 
     /// Send an `AV` `IOCtrl` message.
@@ -244,10 +320,7 @@ impl AvSession {
                 continue;
             }
             self.ack_av_control(&payload).await?;
-            if let Some(media) = self.assemble_video(&payload).await {
-                return Ok(media);
-            }
-            if let Some(media) = assemble_audio(&payload) {
+            if let Some(media) = self.handle_media(&payload).await? {
                 return Ok(media);
             }
             let magic = u16::from_le_bytes([payload[0], payload[1]]);
@@ -257,31 +330,41 @@ impl AvSession {
         }
     }
 
-    async fn send_start_sequence(&mut self, start_token: Option<&[u8]>) -> Result<()> {
-        // The AV library does post-login setup for ~200 ms before the app's
-        // first avSendIOCtrl; the robot drops the start sequence if it arrives
-        // immediately after 0x2100.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        if let Some(token) = start_token {
-            self.send_io(0x9930, token).await?;
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    async fn send_start_sequence(&mut self) -> Result<()> {
+        const GAP: Duration = Duration::from_millis(20);
+
+        if self.start_attempts == 0 {
+            // The AV library does post-login setup for ~200 ms before the app's
+            // first avSendIOCtrl; the robot drops the start sequence if it
+            // arrives immediately after 0x2100. A re-send needs no such wait.
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        self.send_io(0x32a, &[0u8; 8]).await?;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        self.send_io(0x1ff, &[0u8; 8]).await?;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        self.send_io(0x9936, &[0u8; 8]).await?;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        // IOTYPE_USER_IPCAM_AUDIOSTART (listen-only)
-        self.send_io(0x300, &[0u8; 8]).await?;
+        self.start_attempts += 1;
+        self.start_sent_at = Instant::now();
+
+        if let Some(token) = self.start_token.clone() {
+            self.send_io(IOTYPE_EBO_USER_AUTH, &token).await?;
+            tokio::time::sleep(GAP).await;
+        }
+        self.send_io(IOTYPE_EBO_STREAM_SETUP, &[0u8; 8]).await?;
+        tokio::time::sleep(GAP).await;
+        self.send_io(IOTYPE_IPCAM_START, &[0u8; 8]).await?;
+        tokio::time::sleep(GAP).await;
+        self.send_io(IOTYPE_EBO_STREAM_GO, &[0u8; 8]).await?;
+        tokio::time::sleep(GAP).await;
+        self.send_io(IOTYPE_AUDIO_START, &[0u8; 8]).await?;
         self.send_av_heartbeat().await?;
         Ok(())
     }
 
-    async fn assemble_video(&mut self, payload: &[u8]) -> Option<Media> {
-        let chunk = MediaChunk::parse(payload)?;
+    /// Handle one media payload: audio frames arrive whole, video is
+    /// reassembled across chunks.
+    async fn handle_media(&mut self, payload: &[u8]) -> Result<Option<Media>> {
+        let Some(chunk) = MediaChunk::parse(payload) else {
+            return Ok(None);
+        };
         if chunk.kind == CHANNEL_AUDIO {
-            return None;
+            return Ok(audio_frame(&chunk));
         }
         tracing::trace!(
             len = payload.len(),
@@ -291,76 +374,18 @@ impl AvSession {
             index = chunk.index,
             "AV video chunk"
         );
-        let keyframe_chunk = chunk.kind == CHANNEL_VIDEO;
-        let first_chunk = chunk.index == 0 || chunk.total == 1;
-
-        if first_chunk {
-            if self.video_active {
-                // The previous frame never saw its last chunk: a packet was
-                // lost. Drop it and wait for a keyframe.
-                tracing::debug!("AV frame incomplete; waiting for keyframe");
-                self.video.clear();
-                self.video_active = false;
-                self.have_keyframe = false;
-            }
-            if keyframe_chunk {
-                self.video.clear();
-                self.video_keyframe = true;
-            } else if self.have_keyframe {
-                self.video_keyframe = false;
-            } else {
-                return None;
-            }
-            self.video_active = true;
-        } else {
-            if !self.video_active {
-                return None;
-            }
-            if chunk.seq != self.video_seq {
-                tracing::debug!(
-                    expected = self.video_seq,
-                    got = chunk.seq,
-                    "AV chunk sequence gap; waiting for keyframe"
-                );
-                self.video.clear();
-                self.video_active = false;
-                self.have_keyframe = false;
-                return None;
-            }
+        if chunk.last {
+            // The last chunk carries the frame's sequence number; report it in
+            // the Session25 counters as TUTK clients do.
+            self.seq_recv_pkt0 = self.seq_recv_pkt1;
+            self.seq_recv_pkt1 = chunk.seq;
+            self.send_ack_counters(unix_millis()).await?;
         }
-
-        self.video.extend_from_slice(chunk.data);
-        self.video_seq = chunk.seq.wrapping_add(1);
-        if !chunk.last {
-            return None;
+        let media = self.video.push(&chunk);
+        if media.is_some() {
+            self.video_frames += 1;
         }
-
-        // The last chunk carries the frame's sequence number; report it in
-        // the Session25 counters as TUTK clients do.
-        self.seq_recv_pkt0 = self.seq_recv_pkt1;
-        self.seq_recv_pkt1 = chunk.seq;
-        let now = unix_millis();
-        if let Err(error) = self.send_ack_counters(now).await {
-            tracing::debug!(%error, "AV counter send failed");
-        }
-
-        let data = std::mem::take(&mut self.video);
-        let keyframe = self.video_keyframe;
-        self.video_active = false;
-        if data.len() <= 16 || !valid_frame_info(&data[data.len() - 16..]) {
-            tracing::debug!("AV frame missing trailer");
-            self.have_keyframe = false;
-            return None;
-        }
-        let data = strip_frame_info(data);
-        if keyframe {
-            self.have_keyframe = true;
-        }
-        Some(Media::Video {
-            data,
-            codec: 0x50,
-            keyframe,
-        })
+        Ok(media)
     }
 
     async fn ack_av_control(&mut self, payload: &[u8]) -> Result<()> {
@@ -540,19 +565,114 @@ fn msg_av_login(
     b
 }
 
-fn assemble_audio(payload: &[u8]) -> Option<Media> {
-    if payload.len() <= 36 + 16 || payload[0] != 0x0c || !matches!(payload[16], 0x03) {
+/// A complete audio frame from one chunk.
+///
+/// Audio frames are small enough that the EBO never splits them, and reading
+/// the payload out of the parsed chunk makes this work for both the short and
+/// the long media header.
+fn audio_frame(chunk: &MediaChunk<'_>) -> Option<Media> {
+    if chunk.data.len() <= FRAME_INFO_LEN {
         return None;
     }
-    let fi = &payload[payload.len() - 16..];
-    if !is_audio_codec(fi[0]) {
+    let (data, info) = chunk.data.split_at(chunk.data.len() - FRAME_INFO_LEN);
+    if !is_audio_codec(info[0]) {
         return None;
     }
     Some(Media::Audio {
-        data: payload[36..payload.len() - 16].to_vec(),
-        codec: fi[0],
-        flags: fi[2],
+        data: data.to_vec(),
+        codec: info[0],
+        flags: info[2],
     })
+}
+
+/// Length of the per-frame trailer the EBO appends to media payloads.
+const FRAME_INFO_LEN: usize = 16;
+
+/// Reassembles video frames from media chunks.
+///
+/// A frame spans one or more chunks and ends with a 16-byte frame-info trailer.
+/// The chunk sequence number detects loss: after a gap the partial frame is
+/// dropped and the next keyframe awaited, rather than emitting video a decoder
+/// cannot use.
+#[derive(Default)]
+struct VideoAssembler {
+    frame: Vec<u8>,
+    /// True while chunks of a frame are being collected.
+    active: bool,
+    /// Whether the frame being collected is a keyframe.
+    keyframe: bool,
+    /// Expected sequence number of the next chunk of this frame.
+    next_seq: u16,
+    /// True once a complete keyframe has been assembled. P-frames are only
+    /// emitted while this holds; a gap clears it.
+    synced: bool,
+}
+
+impl VideoAssembler {
+    /// Add a chunk, returning a frame once one is complete.
+    fn push(&mut self, chunk: &MediaChunk<'_>) -> Option<Media> {
+        let starts_frame = chunk.index == 0 || chunk.total == 1;
+        if starts_frame {
+            if self.active {
+                // The previous frame never saw its last chunk: a packet was
+                // lost. Drop it and wait for a keyframe.
+                tracing::debug!("AV frame incomplete; waiting for keyframe");
+                self.desync();
+            }
+            if chunk.kind == CHANNEL_VIDEO {
+                self.frame.clear();
+                self.keyframe = true;
+            } else if self.synced {
+                self.keyframe = false;
+            } else {
+                return None;
+            }
+            self.active = true;
+        } else {
+            if !self.active {
+                return None;
+            }
+            if chunk.seq != self.next_seq {
+                tracing::debug!(
+                    expected = self.next_seq,
+                    got = chunk.seq,
+                    "AV chunk sequence gap; waiting for keyframe"
+                );
+                self.desync();
+                return None;
+            }
+        }
+
+        self.frame.extend_from_slice(chunk.data);
+        self.next_seq = chunk.seq.wrapping_add(1);
+        if !chunk.last {
+            return None;
+        }
+
+        let data = std::mem::take(&mut self.frame);
+        let keyframe = self.keyframe;
+        self.active = false;
+        if data.len() <= FRAME_INFO_LEN || !valid_frame_info(&data[data.len() - FRAME_INFO_LEN..]) {
+            tracing::debug!("AV frame missing trailer");
+            self.synced = false;
+            return None;
+        }
+        if keyframe {
+            self.synced = true;
+        }
+        Some(Media::Video {
+            data: strip_frame_info(data),
+            codec: 0x50,
+            keyframe,
+        })
+    }
+
+    /// Drop the partial frame and wait for the next keyframe.
+    fn desync(&mut self) {
+        self.frame.clear();
+        self.active = false;
+        self.synced = false;
+    }
 }
 
 fn valid_frame_info(fi: &[u8]) -> bool {
@@ -561,13 +681,15 @@ fn valid_frame_info(fi: &[u8]) -> bool {
     //   50 00 00 00 02 00 01 00 ...   P-frame
     // Byte 4 is the frame type (it is not always 1), so only the stable
     // structural fields are checked.
-    fi.len() >= 16 && is_video_codec(fi[0]) && fi[1] == 0 && fi[3] == 0 && fi[4] <= 2 && fi[6] == 1
+    fi.len() >= FRAME_INFO_LEN && is_video_codec(fi[0]) && fi[1] == 0 && fi[3] == 0 && fi[4] <= 2 && fi[6] == 1
 }
 
 fn strip_frame_info(mut data: Vec<u8>) -> Vec<u8> {
     // The EBO appends a 16-byte frame-info trailer (codec at offset 0).
-    if data.len() > 16 && valid_frame_info(&data[data.len() - 16..]) {
-        data.truncate(data.len() - 16);
+    if data.len() > FRAME_INFO_LEN
+        && valid_frame_info(&data[data.len() - FRAME_INFO_LEN..])
+    {
+        data.truncate(data.len() - FRAME_INFO_LEN);
     }
     data
 }
@@ -623,16 +745,55 @@ mod tests {
         assert_eq!(u32::from_le_bytes([p[36], p[37], p[38], p[39]]), 0x1ff);
     }
 
-    #[test]
-    fn audio_packet_payload() {
-        let mut p = vec![0u8; 36 + 4 + 16];
+    /// Build a media payload with either header size.
+    /// `flags` bit 0 marks the last chunk, bit 3 selects the long header.
+    fn media_payload(
+        kind: u8,
+        flags: u8,
+        seq: u16,
+        total: u16,
+        index: u16,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let base = if flags & 0x08 == 0 { 16 } else { 24 };
+        let mut p = vec![0u8; base + 20 + body.len()];
         p[0] = 0x0c;
-        p[16] = 0x03;
-        p[36..40].copy_from_slice(&[0xd5, 0x55, 0xd5, 0x55]);
-        let fi = &mut p[40..56];
-        fi[0] = 0x8a;
-        fi[2] = 0x02;
-        match assemble_audio(&p).expect("audio") {
+        p[1] = flags;
+        p[base] = kind;
+        p[base + 2..base + 4].copy_from_slice(&seq.to_le_bytes());
+        p[base + 4..base + 6].copy_from_slice(&total.to_le_bytes());
+        p[base + 6..base + 8].copy_from_slice(&index.to_le_bytes());
+        p[base + 20..].copy_from_slice(body);
+        p
+    }
+
+    fn audio_body(samples: &[u8]) -> Vec<u8> {
+        let mut body = samples.to_vec();
+        let mut info = [0u8; FRAME_INFO_LEN];
+        info[0] = 0x8a; // PCMA
+        info[2] = 0x02;
+        body.extend_from_slice(&info);
+        body
+    }
+
+    fn video_body(samples: &[u8], keyframe: bool) -> Vec<u8> {
+        let mut body = samples.to_vec();
+        let mut info = [0u8; FRAME_INFO_LEN];
+        info[0] = 0x50; // H265
+        info[4] = u8::from(!keyframe) + 1;
+        info[6] = 1;
+        body.extend_from_slice(&info);
+        body
+    }
+
+    fn audio_of(payload: &[u8]) -> Option<Media> {
+        audio_frame(&MediaChunk::parse(payload)?)
+    }
+
+    #[test]
+    fn audio_payload_is_read_from_the_chunk() {
+        let body = audio_body(&[0xd5, 0x55, 0xd5, 0x55]);
+        match audio_of(&media_payload(CHANNEL_AUDIO, 0x01, 0, 1, 0, &body)).expect("audio") {
             Media::Audio { data, codec, flags } => {
                 assert_eq!(data, [0xd5, 0x55, 0xd5, 0x55]);
                 assert_eq!(codec, 0x8a);
@@ -640,6 +801,94 @@ mod tests {
             }
             Media::Video { .. } => panic!("unexpected video frame"),
         }
+    }
+
+    /// The payload offset depends on the header size, so reading it with a
+    /// fixed offset silently mangles long-header audio.
+    #[test]
+    fn long_header_audio_is_read_correctly() {
+        let body = audio_body(&[1, 2, 3, 4]);
+        let short = audio_of(&media_payload(CHANNEL_AUDIO, 0x01, 0, 1, 0, &body));
+        let long = audio_of(&media_payload(CHANNEL_AUDIO, 0x09, 0, 1, 0, &body));
+        match (short, long) {
+            (Some(Media::Audio { data: a, .. }), Some(Media::Audio { data: b, .. })) => {
+                assert_eq!(a, [1, 2, 3, 4]);
+                assert_eq!(b, a, "header size must not change the payload");
+            }
+            other => panic!("expected two audio frames, got {other:?}"),
+        }
+    }
+
+    fn push(assembler: &mut VideoAssembler, payload: &[u8]) -> Option<Media> {
+        assembler.push(&MediaChunk::parse(payload).expect("chunk"))
+    }
+
+    #[test]
+    fn assembles_a_single_chunk_keyframe() {
+        let mut v = VideoAssembler::default();
+        let body = video_body(b"keyframe", true);
+        match push(&mut v, &media_payload(CHANNEL_VIDEO, 0x01, 7, 1, 0, &body)).expect("frame") {
+            Media::Video {
+                data,
+                codec,
+                keyframe,
+            } => {
+                assert_eq!(data, b"keyframe");
+                assert_eq!(codec, 0x50);
+                assert!(keyframe);
+            }
+            Media::Audio { .. } => panic!("unexpected audio frame"),
+        }
+    }
+
+    #[test]
+    fn assembles_a_frame_split_across_chunks() {
+        let mut v = VideoAssembler::default();
+        let tail = video_body(b"-two", true);
+        assert!(push(&mut v, &media_payload(CHANNEL_VIDEO, 0x00, 4, 2, 0, b"one")).is_none());
+        match push(&mut v, &media_payload(CHANNEL_VIDEO, 0x01, 5, 2, 1, &tail)).expect("frame") {
+            Media::Video { data, .. } => assert_eq!(data, b"one-two"),
+            Media::Audio { .. } => panic!("unexpected audio frame"),
+        }
+    }
+
+    /// P-frames are useless to a decoder until a keyframe has been seen, and a
+    /// sequence gap invalidates the frames that follow it.
+    #[test]
+    fn waits_for_a_keyframe_before_and_after_loss() {
+        let mut v = VideoAssembler::default();
+        let pframe = video_body(b"delta", false);
+        assert!(
+            push(&mut v, &media_payload(0x07, 0x01, 1, 1, 0, &pframe)).is_none(),
+            "a P-frame before any keyframe must be dropped"
+        );
+
+        let keyframe = video_body(b"key", true);
+        assert!(push(&mut v, &media_payload(CHANNEL_VIDEO, 0x01, 2, 1, 0, &keyframe)).is_some());
+        assert!(
+            push(&mut v, &media_payload(0x07, 0x01, 3, 1, 0, &pframe)).is_some(),
+            "a P-frame after a keyframe is emitted"
+        );
+
+        // A multi-chunk frame whose second chunk has the wrong sequence number.
+        assert!(push(&mut v, &media_payload(0x07, 0x00, 10, 2, 0, b"part")).is_none());
+        assert!(
+            push(&mut v, &media_payload(0x07, 0x01, 99, 2, 1, &pframe)).is_none(),
+            "a sequence gap must drop the frame"
+        );
+        assert!(
+            push(&mut v, &media_payload(0x07, 0x01, 100, 1, 0, &pframe)).is_none(),
+            "and keep dropping P-frames until the next keyframe"
+        );
+        assert!(push(&mut v, &media_payload(CHANNEL_VIDEO, 0x01, 101, 1, 0, &keyframe)).is_some());
+    }
+
+    #[test]
+    fn frame_without_a_valid_trailer_is_dropped() {
+        let mut v = VideoAssembler::default();
+        let mut body = b"no-trailer-here".to_vec();
+        body.extend_from_slice(&[0u8; FRAME_INFO_LEN]);
+        assert!(push(&mut v, &media_payload(CHANNEL_VIDEO, 0x01, 1, 1, 0, &body)).is_none());
     }
 
     #[test]
