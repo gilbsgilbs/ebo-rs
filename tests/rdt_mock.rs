@@ -54,6 +54,10 @@ fn iotc_data(channel: u8, payload: &[u8]) -> Vec<u8> {
     transcode_blob(&b)
 }
 
+fn rdt_seq(rdt: &[u8]) -> u64 {
+    u64::from_le_bytes(rdt[8..16].try_into().expect("RDT sequence field"))
+}
+
 fn rdt_packet(kind: u8, seq: u64, local_id: u8, payload: &[u8]) -> Vec<u8> {
     let mut b = vec![0u8; 20];
     b[0..4].copy_from_slice(&RDT_MAGIC);
@@ -105,12 +109,20 @@ async fn mock_robot(server: UdpSocket) -> Result<()> {
                             .send_to(&iotc_data(1, &rdt_packet(0x02, 0, local_id, b"status")), to)
                             .await?;
                     }
-                    0x46 if payload.is_empty() => {
-                        ack = true;
-                    }
-                    0x46 => {
+                    // Data is type 0x02 in both directions and 0x46 is only
+                    // ever an acknowledgement. The robot discards a payload
+                    // sent as 0x46, so the mock must not accept one either.
+                    0x02 => {
                         ensure!(payload == b"mav", "unexpected RDT payload");
                         data = true;
+                        let to = client.expect("session address");
+                        server
+                            .send_to(&iotc_data(1, &rdt_packet(0x46, rdt_seq(rdt), 0, b"")), to)
+                            .await?;
+                    }
+                    0x46 => {
+                        ensure!(payload.is_empty(), "0x46 is an ack and carries no payload");
+                        ack = true;
                     }
                     other => anyhow::bail!("unexpected RDT type 0x{other:02x}"),
                 }
@@ -123,7 +135,9 @@ async fn mock_robot(server: UdpSocket) -> Result<()> {
 
 #[tokio::test]
 async fn rdt_hello_data_and_ack() {
-    let server = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind mock robot");
+    let server = UdpSocket::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind mock robot");
     let port = server.local_addr().expect("mock robot address").port();
 
     let mock = tokio::spawn(mock_robot(server));

@@ -5,14 +5,12 @@
 //! this implementation covers the packet types the EBO uses, each a 20-byte
 //! header optionally followed by a payload:
 //!
-//! * `0x01` heartbeat/connection, which the robot acknowledges and which this
-//!   client answers with `0x41`;
-//! * `0x02` server data, acknowledged with `0x46`;
-//! * `0x46` client data, carrying a `MAVLink` frame.
+//! * `0x01` heartbeat/connection, acknowledged with `0x41`;
+//! * `0x02` data, acknowledged with `0x46`.
 //!
-//! Client data and the acknowledgement of server data therefore share type
-//! `0x46` and differ only in whether a payload follows, which is how the robot
-//! and the mock in `tests/rdt_mock.rs` tell them apart.
+//! Both types are direction-independent. The robot accepts data sent as `0x46`
+//! at the transport level and then discards it without acknowledgement, so
+//! commands sent that way silently do nothing.
 //!
 //! `IOTC_Session_Channel_ON` only flips a local flag, so opening the
 //! channel is just a matter of using IOTC channel 1.
@@ -26,8 +24,12 @@ const MAGIC: [u8; 4] = [0x5a, 0x97, 0xc2, 0xf1];
 const HEADER_LEN: usize = 20;
 
 const TYPE_HEARTBEAT: u8 = 0x01;
-const TYPE_DATA_RX: u8 = 0x02;
-const TYPE_DATA_TX: u8 = 0x46;
+/// Data, in either direction.
+const TYPE_DATA: u8 = 0x02;
+/// Acknowledgement of [`TYPE_HEARTBEAT`].
+const ACK_HEARTBEAT: u8 = 0x41;
+/// Acknowledgement of [`TYPE_DATA`].
+const ACK_DATA: u8 = 0x46;
 
 /// A best-effort `RDT` channel for `MAVLink` control/status.
 pub struct RdtChannel {
@@ -38,6 +40,8 @@ pub struct RdtChannel {
     /// 1..=253 when the channel is created.
     local_id: u8,
     peer_id: u8,
+    sent: u64,
+    acked: u64,
 }
 
 fn make_header(kind: u8, len: u16, seq: u64, local_id: u8) -> Vec<u8> {
@@ -60,6 +64,8 @@ impl RdtChannel {
             seq: 0,
             local_id: 1,
             peer_id: 0x4a,
+            sent: 0,
+            acked: 0,
         }
     }
 
@@ -78,17 +84,32 @@ impl RdtChannel {
                 u16::MAX
             )
         })?;
-        let mut header = self.next_header(TYPE_DATA_TX, len);
+        let mut header = self.next_header(TYPE_DATA, len);
         header[16] = 1;
         header[17] = self.peer_id;
         let mut packet = header;
         packet.extend_from_slice(payload);
+        self.sent = self.sent.saturating_add(1);
         self.sender.send_plain(CHANNEL_RDT, &packet).await
     }
 
-    /// Send the RDT type-0x01 heartbeat/connection packet. TUTK sends this
+    /// Data packets sent that the robot has not acknowledged. Briefly non-zero
+    /// after each command; permanently equal to `sent` means the robot is
+    /// discarding them.
+    #[must_use]
+    pub fn unacknowledged(&self) -> u64 {
+        self.sent.saturating_sub(self.acked)
+    }
+
+    /// Data packets the robot has acknowledged.
+    #[must_use]
+    pub fn acknowledged(&self) -> u64 {
+        self.acked
+    }
+
+    /// Send the RDT type-`0x01` heartbeat/connection packet. TUTK sends this
     /// periodically and immediately after opening the channel; the robot
-    /// answers with a type-0x03 connection packet.
+    /// answers with a `0x41` acknowledgement.
     ///
     /// # Errors
     /// Returns an error if the underlying IOTC write fails.
@@ -128,7 +149,7 @@ impl RdtChannel {
             "RDT RX"
         );
         match hdr.kind {
-            TYPE_DATA_RX => {
+            TYPE_DATA => {
                 // Data from the robot: acknowledge and deliver.
                 self.ack(&hdr).await?;
                 Ok(Some(packet[HEADER_LEN..HEADER_LEN + hdr.len].to_vec()))
@@ -138,17 +159,18 @@ impl RdtChannel {
                 self.ack(&hdr).await?;
                 Ok(None)
             }
-            _ => {
-                // 0x41/0x46/... are acknowledgements; nothing to do.
+            ACK_DATA => {
+                self.acked = self.acked.saturating_add(1);
                 Ok(None)
             }
+            _ => Ok(None), // 0x41 and anything else: nothing to do
         }
     }
 
     async fn ack(&mut self, hdr: &RdtHeader) -> Result<()> {
         let ack_type = match hdr.kind {
-            TYPE_HEARTBEAT => 0x41,
-            TYPE_DATA_RX => 0x46,
+            TYPE_HEARTBEAT => ACK_HEARTBEAT,
+            TYPE_DATA => ACK_DATA,
             _ => return Ok(()),
         };
         let mut packet = vec![0u8; HEADER_LEN];
@@ -157,7 +179,7 @@ impl RdtChannel {
         packet[5] = 5;
         // [6..8] zero-length payload
         packet[8..16].copy_from_slice(&hdr.seq.to_le_bytes());
-        packet[16] = u8::from(hdr.kind == TYPE_DATA_RX);
+        packet[16] = u8::from(hdr.kind == TYPE_DATA);
         packet[17] = self.peer_id;
         self.sender.send_plain(CHANNEL_RDT, &packet).await
     }
@@ -202,11 +224,21 @@ impl RdtHeader {
 mod tests {
     use super::*;
 
+    /// Data sent as `0x46` is dropped by the robot without acknowledgement.
+    #[test]
+    fn data_is_type_02_in_both_directions() {
+        assert_eq!(TYPE_DATA, 0x02);
+        assert_eq!(ACK_DATA, 0x46);
+        assert_ne!(TYPE_DATA, ACK_DATA);
+        let header = make_header(TYPE_DATA, 3, 0, 1);
+        assert_eq!(header[4], 0x02, "client data must be type 0x02");
+    }
+
     #[test]
     fn header_roundtrip() {
-        let h = make_header(TYPE_DATA_TX, 0, 7, 42);
+        let h = make_header(TYPE_DATA, 0, 7, 42);
         let parsed = RdtHeader::parse(&h).unwrap();
-        assert_eq!(parsed.kind, TYPE_DATA_TX);
+        assert_eq!(parsed.kind, TYPE_DATA);
         assert_eq!(parsed.len, 0); // header-only packet
         assert_eq!(parsed.seq, 7);
         assert_eq!(parsed.channel, 42);
