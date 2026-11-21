@@ -112,7 +112,9 @@ pub async fn send_client_hello_probe(sender: &IotcSender) -> Result<()> {
 }
 
 const CHANNEL_AUDIO: u8 = 0x03;
+/// Keyframe chunks; `CHANNEL_VIDEO_DELTA` carries the P-frames between them.
 const CHANNEL_VIDEO: u8 = 0x05;
+const CHANNEL_VIDEO_DELTA: u8 = 0x07;
 
 /// `IOTYPE_USER_IPCAM_START`, also used as the AV keepalive.
 const IOTYPE_IPCAM_START: u32 = 0x1ff;
@@ -157,7 +159,7 @@ impl<'a> MediaChunk<'a> {
             return None;
         }
         let kind = media[0];
-        if !matches!(kind, CHANNEL_AUDIO | CHANNEL_VIDEO | 0x07) {
+        if !matches!(kind, CHANNEL_AUDIO | CHANNEL_VIDEO | CHANNEL_VIDEO_DELTA) {
             return None;
         }
         Some(Self {
@@ -589,6 +591,16 @@ fn audio_frame(chunk: &MediaChunk<'_>) -> Option<Media> {
 
 /// Length of the per-frame trailer the EBO appends to media payloads.
 const FRAME_INFO_LEN: usize = 16;
+/// Offset of the trailer's frame counter, which increments by one per frame.
+/// `[12..16]` holds a 33 ms timestamp.
+const FRAME_NUMBER_AT: usize = 8;
+
+fn frame_number(fi: &[u8]) -> u32 {
+    let bytes: [u8; 4] = fi[FRAME_NUMBER_AT..FRAME_NUMBER_AT + 4]
+        .try_into()
+        .unwrap_or([0; 4]);
+    u32::from_le_bytes(bytes)
+}
 
 /// Reassembles video frames from media chunks.
 ///
@@ -603,22 +615,25 @@ struct VideoAssembler {
     active: bool,
     /// Whether the frame being collected is a keyframe.
     keyframe: bool,
-    /// Expected sequence number of the next chunk of this frame.
+    /// Expected sequence number of the next chunk of the frame being
+    /// collected. Audio shares the counter, so it is only meaningful inside a
+    /// frame, whose chunks arrive back to back.
     next_seq: u16,
+    /// Expected value of the next frame's counter, from the frame-info
+    /// trailer. `None` until the first frame arrives.
+    next_frame: Option<u32>,
     /// True once a complete keyframe has been assembled. P-frames are only
     /// emitted while this holds; a gap clears it.
     synced: bool,
 }
 
 impl VideoAssembler {
-    /// Add a chunk, returning a frame once one is complete.
+    /// Add a video chunk, returning a frame once one is complete.
     fn push(&mut self, chunk: &MediaChunk<'_>) -> Option<Media> {
         let starts_frame = chunk.index == 0 || chunk.total == 1;
         if starts_frame {
             if self.active {
-                // The previous frame never saw its last chunk: a packet was
-                // lost. Drop it and wait for a keyframe.
-                tracing::debug!("AV frame incomplete; waiting for keyframe");
+                tracing::debug!("AV frame incomplete; waiting for a keyframe");
                 self.desync();
             }
             if chunk.kind == CHANNEL_VIDEO {
@@ -638,7 +653,7 @@ impl VideoAssembler {
                 tracing::debug!(
                     expected = self.next_seq,
                     got = chunk.seq,
-                    "AV chunk sequence gap; waiting for keyframe"
+                    "AV chunk lost; waiting for a keyframe"
                 );
                 self.desync();
                 return None;
@@ -657,6 +672,17 @@ impl VideoAssembler {
         if data.len() <= FRAME_INFO_LEN || !valid_frame_info(&data[data.len() - FRAME_INFO_LEN..]) {
             tracing::debug!("AV frame missing trailer");
             self.synced = false;
+            return None;
+        }
+        // A frame whose own chunks all arrived is still useless if the frame
+        // it references was lost, which the trailer's counter is the only way
+        // to see: audio shares the chunk sequence, so a gap there says nothing.
+        let number = frame_number(&data[data.len() - FRAME_INFO_LEN..]);
+        let lost = self.next_frame.is_some_and(|expected| number != expected);
+        self.next_frame = Some(number.wrapping_add(1));
+        if lost && !keyframe {
+            tracing::debug!(number, "AV frame lost; waiting for a keyframe");
+            self.desync();
             return None;
         }
         if keyframe {
@@ -784,12 +810,13 @@ mod tests {
         body
     }
 
-    fn video_body(samples: &[u8], keyframe: bool) -> Vec<u8> {
+    fn video_body(samples: &[u8], keyframe: bool, number: u32) -> Vec<u8> {
         let mut body = samples.to_vec();
         let mut info = [0u8; FRAME_INFO_LEN];
         info[0] = 0x50; // H265
         info[4] = u8::from(!keyframe) + 1;
         info[6] = 1;
+        info[FRAME_NUMBER_AT..FRAME_NUMBER_AT + 4].copy_from_slice(&number.to_le_bytes());
         body.extend_from_slice(&info);
         body
     }
@@ -834,7 +861,7 @@ mod tests {
     #[test]
     fn assembles_a_single_chunk_keyframe() {
         let mut v = VideoAssembler::default();
-        let body = video_body(b"keyframe", true);
+        let body = video_body(b"keyframe", true, 1);
         match push(&mut v, &media_payload(CHANNEL_VIDEO, 0x01, 7, 1, 0, &body)).expect("frame") {
             Media::Video {
                 data,
@@ -852,54 +879,55 @@ mod tests {
     #[test]
     fn assembles_a_frame_split_across_chunks() {
         let mut v = VideoAssembler::default();
-        let tail = video_body(b"-two", true);
-        assert!(push(&mut v, &media_payload(CHANNEL_VIDEO, 0x00, 4, 2, 0, b"one")).is_none());
-        match push(&mut v, &media_payload(CHANNEL_VIDEO, 0x01, 5, 2, 1, &tail)).expect("frame") {
+        let tail = video_body(b"-two", true, 1);
+        assert!(push(&mut v, &media_payload(CHANNEL_VIDEO, 0x00, 0, 2, 0, b"one")).is_none());
+        match push(&mut v, &media_payload(CHANNEL_VIDEO, 0x01, 1, 2, 1, &tail)).expect("frame") {
             Media::Video { data, .. } => assert_eq!(data, b"one-two"),
             Media::Audio { .. } => panic!("unexpected audio frame"),
         }
     }
 
     /// P-frames are useless to a decoder until a keyframe has been seen, and a
-    /// sequence gap invalidates the frames that follow it.
+    /// frame that references a lost frame is just as useless.
     #[test]
     fn waits_for_a_keyframe_before_and_after_loss() {
         let mut v = VideoAssembler::default();
-        let pframe = video_body(b"delta", false);
+        let delta = CHANNEL_VIDEO_DELTA;
+        let p = |n| video_body(b"delta", false, n);
+        let k = |n| video_body(b"key", true, n);
+
         assert!(
-            push(&mut v, &media_payload(0x07, 0x01, 1, 1, 0, &pframe)).is_none(),
+            push(&mut v, &media_payload(delta, 0x01, 0, 1, 0, &p(1))).is_none(),
             "a P-frame before any keyframe must be dropped"
         );
-
-        let keyframe = video_body(b"key", true);
+        assert!(push(&mut v, &media_payload(CHANNEL_VIDEO, 0x01, 1, 1, 0, &k(2))).is_some());
+        // Audio shares the chunk sequence, so the jump from 1 to 9 is audio in
+        // between, not loss.
         assert!(
-            push(
-                &mut v,
-                &media_payload(CHANNEL_VIDEO, 0x01, 2, 1, 0, &keyframe)
-            )
-            .is_some()
-        );
-        assert!(
-            push(&mut v, &media_payload(0x07, 0x01, 3, 1, 0, &pframe)).is_some(),
+            push(&mut v, &media_payload(delta, 0x01, 9, 1, 0, &p(3))).is_some(),
             "a P-frame after a keyframe is emitted"
         );
 
-        // A multi-chunk frame whose second chunk has the wrong sequence number.
-        assert!(push(&mut v, &media_payload(0x07, 0x00, 10, 2, 0, b"part")).is_none());
+        // Frame 4 never arrives, so frame 5 references a frame the decoder
+        // does not have.
         assert!(
-            push(&mut v, &media_payload(0x07, 0x01, 99, 2, 1, &pframe)).is_none(),
-            "a sequence gap must drop the frame"
+            push(&mut v, &media_payload(delta, 0x01, 10, 1, 0, &p(5))).is_none(),
+            "a P-frame after a lost frame must be dropped"
         );
         assert!(
-            push(&mut v, &media_payload(0x07, 0x01, 100, 1, 0, &pframe)).is_none(),
-            "and keep dropping P-frames until the next keyframe"
+            push(&mut v, &media_payload(delta, 0x01, 11, 1, 0, &p(6))).is_none(),
+            "and the stream stays desynced until a keyframe"
         );
         assert!(
-            push(
-                &mut v,
-                &media_payload(CHANNEL_VIDEO, 0x01, 101, 1, 0, &keyframe)
-            )
-            .is_some()
+            push(&mut v, &media_payload(CHANNEL_VIDEO, 0x01, 12, 1, 0, &k(9))).is_some(),
+            "a keyframe resynchronizes even after lost frames"
+        );
+
+        // A multi-chunk frame whose second chunk is lost.
+        assert!(push(&mut v, &media_payload(delta, 0x00, 13, 2, 0, b"part")).is_none());
+        assert!(
+            push(&mut v, &media_payload(delta, 0x01, 15, 2, 1, &p(10))).is_none(),
+            "a chunk lost inside a frame must drop it"
         );
     }
 
