@@ -1,11 +1,7 @@
 //! Configuration and credential loading.
 //!
-//! `ebo.toml` is the only source of settings; command-line flags override the
-//! few values they expose. The client needs three pieces of robot-specific data:
-//! the 20-character TUTK UID, the token, and the account/identity used for the
-//! AV channel. All three can be read from the robot itself with `ebo discover`,
-//! so no cloud account is involved. The auth key defaults to a static string
-//! from the ROLA app. No license key is required.
+//! `ebo.toml` is the only source of settings; the command-line flags that
+//! expose a value override it.
 
 use std::io::Write;
 use std::net::Ipv4Addr;
@@ -19,36 +15,33 @@ pub const DEFAULT_AUTH_KEY: &str = "3C7VTIGz";
 /// Config file loaded when `--config` is not given.
 const DEFAULT_CONFIG_PATH: &str = "ebo.toml";
 
+/// A misspelled or removed key is a parse error, not a setting that silently
+/// does nothing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
-    /// 20-character TUTK UID. Required: without it the robot cannot be
-    /// discovered or addressed.
+    /// 20-character TUTK UID. Required.
     pub uid: String,
-    /// TUTK AV token/password. Required: AV login and therefore media,
-    /// status, and control fail without it.
+    /// TUTK AV token/password. Required.
     pub token: String,
-    /// AV account/identity. Required: AV login fails without it.
+    /// AV account/identity. Required.
     pub identity: String,
-    /// IOTC discovery/auth key: static string from the ROLA app. Defaults to
-    /// the built-in value. A wrong value prevents discovery/session setup.
+    /// IOTC discovery/auth key: static string from the ROLA app.
     #[serde(default = "default_auth_key")]
     pub auth_key: String,
-    /// Robot LAN address. Required for the high-port scan; without it, only
-    /// the classic discovery ports and a subnet sweep are tried.
+    /// Robot LAN address. Without it, every LAN neighbour is scanned instead.
     #[serde(default)]
     pub robot_ip: Option<Ipv4Addr>,
-    /// Robot IOTC UDP port. Optional: when omitted, the client scans the
-    /// robot's high UDP ports; setting the wrong port prevents connection.
+    /// Robot IOTC UDP port. The EBO picks a new one on every boot, so a pinned
+    /// value goes stale; omitting it makes the client scan for the port.
     #[serde(default)]
     pub robot_port: Option<u16>,
     /// Enabot numeric user id, used only by `ebo discover`.
     #[serde(default)]
     pub user_id: Option<String>,
-    /// Optional cloud JWT for the `0x9930` authorization message. Omitting it
-    /// skips that message, which is the recommended fully-offline setup: the
-    /// validated firmware streams without it. On firmware that requires it,
-    /// video/audio may not start; discovery, status, and control are
-    /// unaffected either way. A malformed or expired token is a startup error.
+    /// Cloud JWT for the optional `0x9930` authorization message. Omitting it
+    /// skips the message; firmware that requires it may then not start media.
+    /// A malformed or expired token is a startup error.
     #[serde(default)]
     pub start_token: Option<String>,
 }
@@ -84,11 +77,8 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Load the configuration without requiring credentials, for `ebo discover`,
-    /// which obtains them itself.
-    ///
-    /// Reads `--config` when given, otherwise `ebo.toml` in the current
-    /// directory when it exists, otherwise returns the defaults.
+    /// Load without requiring credentials, for `ebo discover`. Reads
+    /// `--config`, else `ebo.toml`, else returns the defaults.
     ///
     /// # Errors
     /// Returns an error if the config file cannot be read or parsed.

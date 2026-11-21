@@ -2,9 +2,10 @@
 //!
 //! The robot is a TUTK device. On the LAN the client performs a small UDP
 //! discovery/session handshake and then carries AV/RDT data in IOTC packets
-//! (command `0x0407`, response `0x0408`). Discovery first tries the classic
-//! port 32761 and, when `robot_ip` is pinned, scans the high UDP range for the
-//! port the robot chose at boot.
+//! (command `0x0407`, response `0x0408`). The EBO does not answer the classic
+//! TUTK port 32761 at all: it listens only on a high UDP port that it picks
+//! afresh on every boot, so discovery works by scanning that range -- on the
+//! configured `robot_ip`, or on each LAN neighbour when no address is set.
 //!
 //! Only the direct LAN path is implemented. There is no master server, relay,
 //! NAT traversal, or cloud account involved.
@@ -292,61 +293,51 @@ async fn discover_robot(
     // returns the session id it wants us to use.
     let zero_packet = transcode_blob(&msg_disco(uid, auth_key, [0u8; 8], 1));
 
-    let start = tokio::time::Instant::now();
-    let deadline = start + Duration::from_secs(20);
-    let mut scanned = false;
-    let mut swept = false;
-    loop {
+    // Cheap targets first; twice, so one lost datagram does not cost a scan.
+    for _ in 0..2 {
         for target in &targets {
             tracing::trace!(target = %target, "IOTC discovery TX");
             socket.send_to(&packet, *target).await?;
             socket.send_to(&zero_packet, *target).await?;
         }
-
         if let Some(found) =
             drain_disco_reply(socket, uid, request_sid, Duration::from_millis(700)).await?
         {
             return Ok(found);
         }
-
-        let elapsed = start.elapsed();
-        if !scanned
-            && elapsed > Duration::from_secs(1)
-            && let (Some(ip), None) = (robot_ip, robot_port)
-        {
-            scanned = true;
-            if let Some(found) = discover_port_scan(socket, uid, auth_key, ip, request_sid).await? {
-                return Ok(found);
-            }
-        }
-
-        if !swept && robot_port.is_none() && elapsed > Duration::from_secs(2) {
-            swept = true;
-            if let Some(found) = discover_sweep(socket, uid, auth_key, request_sid).await? {
-                return Ok(found);
-            }
-        }
-
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(300)).await;
     }
 
-    // Which advice applies depends on how we were asked to look: the high-port
-    // scan, which is what actually finds a rebooted EBO, needs `robot_ip`.
-    if robot_ip.is_some() {
+    // A pinned port is a promise that there is nothing to search for.
+    if let Some(port) = robot_port {
         bail!(
-            "no TUTK discovery response from {} (the robot may be powered off or on \
-             another subnet, or another TUTK client may hold its single session)",
-            robot_ip.map_or_else(String::new, |ip| ip.to_string())
+            "no TUTK discovery response from {}:{port}. The EBO picks a new high UDP \
+             port on every boot, so a pinned `robot_port` goes stale: remove it and \
+             the port is found by scanning",
+            robot_ip.map_or_else(|| "the robot".to_string(), |ip| ip.to_string())
         );
     }
+
+    // Then the scan, which is what actually finds an EBO.
+    let hosts = match robot_ip {
+        Some(ip) => vec![ip],
+        None => lan_neighbours(socket, &packet).await,
+    };
+    if hosts.is_empty() {
+        bail!(
+            "no LAN neighbour to search: no IPv4 interface or neighbour table entry was \
+             found, so there is nowhere to look for the robot. Set `robot_ip` in the \
+             configuration"
+        );
+    }
+    if let Some(found) = scan_high_ports(socket, &packet, &hosts, uid, request_sid).await? {
+        return Ok(found);
+    }
+
     bail!(
-        "no TUTK discovery response from robot. Without `robot_ip` only the classic \
-         port {LAN_PORT} and port {OBSERVED_HIGH_PORT} are probed, and the EBO picks a \
-         new high UDP port at boot: set `robot_ip` in the configuration to enable the \
-         high-port scan, or run `ebo discover` to find the robot's address"
+        "no TUTK discovery response after scanning the high UDP ports of {} host(s). \
+         The robot may be powered off, asleep, on another subnet, or another TUTK \
+         client may hold its single session",
+        hosts.len()
     )
 }
 
@@ -459,32 +450,44 @@ fn parse_disco(data: &[u8], uid: &str, probe: [u8; 8]) -> Option<[u8; 8]> {
     Some(sid)
 }
 
-/// Find the robot's IOTC port when the firmware does not answer the classic
-/// discovery port. A sleeping EBO still answers on the high UDP port chosen at
-/// boot, but that port is not advertised on the LAN; clients that use TUTK's
-/// cloud can learn it there. A short local scan avoids that dependency.
-async fn discover_port_scan(
+/// Scan the high UDP ports of every host in `hosts` for the robot's IOTC
+/// endpoint. All hosts are probed together, batch by batch; the read after
+/// each batch ends the scan early and keeps the receive buffer from
+/// overflowing.
+async fn scan_high_ports(
     socket: &UdpSocket,
+    packet: &[u8],
+    hosts: &[Ipv4Addr],
     uid: &str,
-    auth_key: &str,
-    ip: Ipv4Addr,
     probe: [u8; 8],
 ) -> Result<Option<(SocketAddr, [u8; 8])>> {
     const BATCH: u16 = 2000;
-    const RANGES: [(u16, u16); 2] = [(30000, 50000), (50001, 60999)];
+    /// The whole dynamic range, likeliest part first: every port the EBO has
+    /// been observed to pick was in 30000..=50000.
+    const RANGES: [(u16, u16); 3] = [(30000, 60999), (1024, 29999), (61000, 65535)];
 
-    let packet = transcode_blob(&msg_disco(uid, auth_key, probe, 1));
     for (start, end) in RANGES {
-        tracing::debug!(%ip, start, end, "scanning robot UDP ports for IOTC");
+        tracing::debug!(
+            hosts = hosts.len(),
+            start,
+            end,
+            "scanning high UDP ports for the robot's IOTC endpoint"
+        );
         let mut port = start;
-        while port <= end {
+        loop {
             let batch_end = port.saturating_add(BATCH - 1).min(end);
             for candidate in port..=batch_end {
-                let _ = socket
-                    .send_to(&packet, SocketAddr::new(IpAddr::V4(ip), candidate))
-                    .await;
+                for host in hosts {
+                    let _ = socket
+                        .send_to(packet, SocketAddr::new(IpAddr::V4(*host), candidate))
+                        .await;
+                }
             }
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            if let Some(found) =
+                drain_disco_reply(socket, uid, probe, Duration::from_millis(20)).await?
+            {
+                return Ok(Some(found));
+            }
             if batch_end == end {
                 break;
             }
@@ -524,88 +527,96 @@ async fn drain_disco_reply(
     Ok(None)
 }
 
-async fn discover_sweep(
-    socket: &UdpSocket,
-    uid: &str,
-    auth_key: &str,
-    probe: [u8; 8],
-) -> Result<Option<(SocketAddr, [u8; 8])>> {
-    let targets = sweep_targets();
-    if targets.is_empty() {
-        return Ok(None);
+/// Hosts to scan when no `robot_ip` is configured. Probing every address on
+/// the subnet makes the kernel resolve them, so the neighbour table then lists
+/// the live hosts -- the only ones worth scanning every port of.
+async fn lan_neighbours(socket: &UdpSocket, packet: &[u8]) -> Vec<Ipv4Addr> {
+    /// A scan is one datagram per port per host, so the list is capped.
+    const MAX_HOSTS: usize = 32;
+
+    let subnet = subnet_hosts();
+    tracing::debug!(
+        addresses = subnet.len(),
+        "probing the local subnet to find the live hosts"
+    );
+    for ip in &subnet {
+        let _ = socket
+            .send_to(packet, SocketAddr::new(IpAddr::V4(*ip), LAN_PORT))
+            .await;
     }
-    tracing::debug!(count = targets.len(), "IOTC unicast discovery sweep");
-    let pkt = transcode_blob(&msg_disco(uid, auth_key, probe, 1));
-    for target in &targets {
-        let _ = socket.send_to(&pkt, *target).await;
+    // Wait for the kernel's address resolution, not for a reply.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+
+    let mut hosts = neighbours();
+    hosts.retain(|ip| subnet.binary_search(ip).is_ok());
+    if hosts.len() > MAX_HOSTS {
+        tracing::warn!(
+            found = hosts.len(),
+            scanning = MAX_HOSTS,
+            "more LAN neighbours than the scan covers; set `robot_ip` to search directly"
+        );
+        hosts.truncate(MAX_HOSTS);
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    let mut buf = [0u8; 2048];
-    while tokio::time::Instant::now() < deadline {
-        let left = deadline - tokio::time::Instant::now();
-        let Ok(Ok((n, from))) = timeout(left, socket.recv_from(&mut buf)).await else {
+    tracing::info!(hosts = hosts.len(), "LAN neighbours to scan for the robot");
+    hosts
+}
+
+/// Every address on the local IPv4 subnets, excluding this host, the network
+/// and the broadcast address. A subnet wider than a `/24` is narrowed to the
+/// `/24` around this host, since scanning more than that is not practical.
+fn subnet_hosts() -> Vec<Ipv4Addr> {
+    let Ok(interfaces) = if_addrs::get_if_addrs() else {
+        tracing::debug!("cannot list interfaces; no hosts to scan");
+        return Vec::new();
+    };
+    let mut hosts = Vec::new();
+    for iface in interfaces {
+        if iface.is_loopback() {
+            continue;
+        }
+        let if_addrs::IfAddr::V4(v4) = iface.addr else {
             continue;
         };
-        let data = reverse_transcode_blob(&buf[..n]);
-        if let Some(sid) = parse_disco(&data, uid, probe) {
-            return Ok(Some((from, sid)));
+        let (ip, mask) = (u32::from(v4.ip), u32::from(v4.netmask));
+        if mask == 0 {
+            continue;
         }
+        let (mut first, mut last) = ((ip & mask) + 1, (ip | !mask).saturating_sub(1));
+        if last.saturating_sub(first) > 254 {
+            first = (ip & 0xffff_ff00) + 1;
+            last = first | 0xff;
+        }
+        hosts.extend(
+            (first..=last)
+                .filter(|&host| host != ip)
+                .map(Ipv4Addr::from),
+        );
     }
-    Ok(None)
+    hosts.sort_unstable();
+    hosts.dedup();
+    hosts
 }
 
-fn sweep_targets() -> Vec<SocketAddr> {
-    let mut ips = Vec::new();
-    parse_arp_into(&mut ips);
-    if let Ok(ifaces) = if_addrs::get_if_addrs() {
-        for iface in ifaces {
-            if let if_addrs::IfAddr::V4(v4) = iface.addr {
-                let ip = u32::from(v4.ip);
-                let mask = u32::from(v4.netmask);
-                if mask == 0 {
-                    continue;
-                }
-                let net = ip & mask;
-                let bcast = net | !mask;
-                let mut start = net.saturating_add(1);
-                let mut end = bcast.saturating_sub(1);
-                if end.saturating_sub(start) > 512 {
-                    start = ip & 0xffff_ff00;
-                    end = start | 0xff;
-                }
-                for host in start..=end {
-                    if host != ip {
-                        ips.push(Ipv4Addr::from(host));
-                    }
-                }
-            }
-        }
-    }
+/// The IPv4 neighbours the kernel has resolved.
+fn neighbours() -> Vec<Ipv4Addr> {
+    let Ok(text) = std::fs::read_to_string("/proc/net/arp") else {
+        tracing::debug!("no /proc/net/arp; every address on the subnet is a candidate");
+        return subnet_hosts();
+    };
+    let mut ips: Vec<Ipv4Addr> = text
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut cols = line.split_whitespace();
+            let ip = cols.next()?;
+            // Columns: address, HW type, flags, HW address, mask, device.
+            let hw = cols.nth(2)?;
+            (hw != "00:00:00:00:00:00").then(|| ip.parse().ok())?
+        })
+        .collect();
     ips.sort_unstable();
     ips.dedup();
-    let mut targets = Vec::new();
-    for ip in ips {
-        for port in [OBSERVED_HIGH_PORT, LAN_PORT] {
-            targets.push(SocketAddr::new(IpAddr::V4(ip), port));
-        }
-    }
-    targets
-}
-
-fn parse_arp_into(ips: &mut Vec<Ipv4Addr>) {
-    let Ok(text) = std::fs::read_to_string("/proc/net/arp") else {
-        tracing::debug!("no /proc/net/arp; the discovery sweep will skip known neighbours");
-        return;
-    };
-    for line in text.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 4
-            && cols[3] != "00:00:00:00:00:00"
-            && let Ok(ip) = cols[0].parse()
-        {
-            ips.push(ip);
-        }
-    }
+    ips
 }
 
 fn discovery_targets(robot_ip: Option<Ipv4Addr>, robot_port: Option<u16>) -> Vec<SocketAddr> {
@@ -622,10 +633,10 @@ fn discovery_targets(robot_ip: Option<Ipv4Addr>, robot_port: Option<u16>) -> Vec
         ];
     }
 
+    // The EBO does not answer LAN_PORT; this only finds a TUTK device that
+    // does. The directed broadcast comes from the interface list rather than a
+    // route lookup, so it works with no default route.
     let mut targets = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), LAN_PORT)];
-    // A directed broadcast is more reliable than 255.255.255.255 on some Wi-Fi
-    // routers. Taking it from the interface list rather than from a route
-    // lookup keeps this working on a network with no default route.
     targets.extend(
         broadcast_addresses()
             .into_iter()
