@@ -13,7 +13,7 @@ external SDK is required at runtime.
 | Audio out (speaker) | Not implemented |
 | Volume control | Not implemented |
 | Still image | `ebo snapshot`, the first keyframe, with an optional JPEG through `ffmpeg` |
-| Stream quality | `ebo quality get` / `ebo quality set auto\|high\|medium\|low` |
+| Stream quality | `ebo quality get` / `ebo quality set auto\|high\|medium\|low`; `high` is accepted but delivered no video here |
 | Throughput and loss | `ebo stats`, and a summary at the end of `ebo stream` |
 | Drive | Forward/back and turn, as timed pulses; the robot confirms every frame |
 | Speed | `--speed` per command, or `speed` in the configuration file. `ebo speed set 0..100` writes the robot's stored level, which it echoes back; no effect on travel was measurable |
@@ -337,6 +337,12 @@ Verified on hardware:
   numbered never arrived (310 of 701), measured from the frame-info counter;
 * `ebo snapshot`: an 848x480 keyframe written 4.4 s after the command, decoded
   to JPEG with the full luma range;
+* stream quality: `low` and `medium` are set, echoed back and deliver video.
+  `high` (channel 1, 4096 kbit/s) is accepted and echoed, and then no video
+  arrives at all -- 0 frames in two separate 20 s sessions while audio and
+  status kept flowing and the client re-sent the stream start four times.
+  Either channel 1 is not delivered to this client or the link cannot carry
+  4096 kbit/s; it was losing 45-88% at 1500;
 * session release, and discovery under repetition: six consecutive runs 15 s
   apart all found the robot, in 3-11 s.
 
