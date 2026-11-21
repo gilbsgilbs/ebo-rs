@@ -14,7 +14,10 @@ use ebo_rs::config::Config;
 use ebo_rs::ebo::discover;
 use ebo_rs::ebo::mavlink::Status;
 use ebo_rs::robot::{Action, Command, Event, Robot};
-use ebo_rs::tutk::av::Media;
+use ebo_rs::tutk::av::{
+    IOTYPE_QUALITY_GET, IOTYPE_QUALITY_GET_REPLY, IOTYPE_QUALITY_SET, IOTYPE_QUALITY_SET_REPLY,
+    Media, Quality, StreamStats, quality_set_payload,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -81,11 +84,105 @@ enum Cmd {
         /// Do not print stream statistics to stderr.
         #[arg(long)]
         quiet: bool,
+        /// Stop the robot's audio feed as soon as the session is up.
+        #[arg(long)]
+        no_audio: bool,
     },
 
     /// Send a raw `MAVLink` frame (hex) over the `RDT` control channel.
     #[command(about = "Send a raw MAVLink frame (hex) over the RDT control channel")]
     RawMavlink { hex: String },
+
+    /// Read or set the video quality the robot sends.
+    Quality {
+        #[command(subcommand)]
+        command: QualityCmd,
+    },
+
+    /// Save one still image from the camera.
+    Snapshot {
+        /// Where to write the raw keyframe.
+        #[arg(long, default_value = "snapshot.h265")]
+        out: PathBuf,
+        /// Also write a JPEG beside it, using `ffmpeg`.
+        #[arg(long)]
+        jpeg: bool,
+        /// Seconds to wait for a keyframe.
+        #[arg(long, default_value_t = 15)]
+        timeout: u64,
+    },
+
+    /// Measure throughput, frame rate and loss for a few seconds.
+    Stats {
+        #[arg(long, default_value_t = 15)]
+        seconds: u64,
+    },
+
+    /// Send a TUTK AV `IOCtrl` and print the robot's reply (diagnostic).
+    #[command(about = "Send a TUTK AV IOCtrl and print the robot's reply")]
+    Ioctl {
+        /// `IOCtrl` type to send, in hex (e.g. 0x322). Omit with --listen.
+        io_type: Option<String>,
+        /// Request payload, in hex. Defaults to eight zero bytes.
+        payload: Option<String>,
+        /// Print every inbound `IOCtrl` for this many seconds and exit.
+        #[arg(long)]
+        listen: Option<u64>,
+        /// Reply type to wait for, in hex. Defaults to the request type + 1.
+        #[arg(long)]
+        wait: Option<String>,
+        /// Seconds to wait for the reply.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+    },
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum QualityCmd {
+    /// Print what the client asked for and what the robot is sending.
+    Get,
+    /// Set the level.
+    Set { level: Level },
+}
+
+/// The ROLA app's EBO SE quality levels, as channel/bitrate pairs.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Level {
+    Auto,
+    High,
+    Medium,
+    Low,
+}
+
+impl Level {
+    fn pair(self) -> (i32, i32) {
+        match self {
+            Self::Auto => (0, 0),
+            Self::High => (1, 4096),
+            Self::Medium => (3, 1500),
+            Self::Low => (3, 768),
+        }
+    }
+
+    /// The level a channel/bitrate pair belongs to, if any.
+    fn name(channel: i32, bitrate: i32) -> Option<&'static str> {
+        [
+            (Self::Auto, "auto"),
+            (Self::High, "high"),
+            (Self::Medium, "medium"),
+            (Self::Low, "low"),
+        ]
+        .into_iter()
+        .find(|(level, _)| level.pair() == (channel, bitrate))
+        .map(|(_, name)| name)
+    }
+}
+
+/// Parse a `0x`-prefixed or bare hexadecimal `IOCtrl` type.
+fn parse_io_type(value: &str) -> Result<u32> {
+    let text = value.trim();
+    u32::from_str_radix(text.trim_start_matches("0x"), 16)
+        .with_context(|| format!("`{text}` is not a hexadecimal IOCtrl type"))
 }
 
 /// Accept only the actions that exist, and list them in `--help`.
@@ -147,6 +244,25 @@ enum Task {
     Stream {
         audio_out: Option<PathBuf>,
         quiet: bool,
+        no_audio: bool,
+    },
+    Quality {
+        command: QualityCmd,
+    },
+    Snapshot {
+        out: PathBuf,
+        jpeg: bool,
+        timeout: u64,
+    },
+    Stats {
+        seconds: u64,
+    },
+    Ioctl {
+        io_type: Option<u32>,
+        payload: Vec<u8>,
+        listen: Option<u64>,
+        wait: Option<u32>,
+        timeout: u64,
     },
 }
 
@@ -174,6 +290,11 @@ enum StreamCmd {
     Stop,
     /// Send a raw `MAVLink` frame (hex) over the control channel.
     Raw { hex: String },
+    /// Start or stop the robot's audio feed.
+    Audio {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
     /// End the stream.
     Quit,
 }
@@ -219,10 +340,37 @@ async fn main() -> Result<()> {
             duration_ms,
         } => Task::Run(direction.command(speed, duration_ms)),
         Cmd::Action { action } => Task::Run(Command::Action(action)),
-        Cmd::Stream { audio_out, quiet } => Task::Stream { audio_out, quiet },
+        Cmd::Stream {
+            audio_out,
+            quiet,
+            no_audio,
+        } => Task::Stream {
+            audio_out,
+            quiet,
+            no_audio,
+        },
         Cmd::RawMavlink { hex } => Task::Run(Command::RawMavlink(
             hex::decode(hex.trim()).context("hex decode")?,
         )),
+        Cmd::Quality { command } => Task::Quality { command },
+        Cmd::Snapshot { out, jpeg, timeout } => Task::Snapshot { out, jpeg, timeout },
+        Cmd::Stats { seconds } => Task::Stats { seconds },
+        Cmd::Ioctl {
+            io_type,
+            payload,
+            listen,
+            wait,
+            timeout,
+        } => Task::Ioctl {
+            io_type: io_type.as_deref().map(parse_io_type).transpose()?,
+            payload: match payload {
+                Some(hex) => hex::decode(hex.trim()).context("hex decode")?,
+                None => vec![0u8; 8],
+            },
+            listen,
+            wait: wait.as_deref().map(parse_io_type).transpose()?,
+            timeout,
+        },
     };
 
     let cfg = Config::load(config_path)?;
@@ -232,9 +380,28 @@ async fn main() -> Result<()> {
     let result = match task {
         Task::Status => status_cmd(&mut robot).await,
         Task::Run(cmd) => run_one_command(&mut robot, &commands, cmd).await,
-        Task::Stream { audio_out, quiet } => {
+        Task::Stream {
+            audio_out,
+            quiet,
+            no_audio,
+        } => {
+            if no_audio {
+                commands.send(Command::Audio(false)).await?;
+            }
             stream_cmd(&mut robot, &commands, audio_out, quiet).await
         }
+        Task::Quality { command } => quality_cmd(&mut robot, command).await,
+        Task::Snapshot { out, jpeg, timeout } => {
+            snapshot_cmd(&mut robot, &out, jpeg, timeout).await
+        }
+        Task::Stats { seconds } => stats_cmd(&mut robot, seconds).await,
+        Task::Ioctl {
+            io_type,
+            payload,
+            listen,
+            wait,
+            timeout,
+        } => ioctl_cmd(&mut robot, io_type, &payload, listen, wait, timeout).await,
     };
 
     // Release the robot's session even when the command failed: it serves one
@@ -301,6 +468,8 @@ async fn discover_cmd(
 
 /// How long to wait for a status report or a command acknowledgement.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often `ebo stream` reports throughput.
+const STATS_EVERY: Duration = Duration::from_secs(5);
 
 /// Pump the event loop until `want` accepts an event, or the timeout expires.
 async fn wait_for<T>(
@@ -356,6 +525,198 @@ async fn run_one_command(
     Ok(())
 }
 
+/// Read or set the stream quality and print the robot's answer.
+async fn quality_cmd(robot: &mut Robot, command: QualityCmd) -> Result<()> {
+    let (io_type, payload, reply_type) = match command {
+        QualityCmd::Get => (IOTYPE_QUALITY_GET, vec![0u8; 8], IOTYPE_QUALITY_GET_REPLY),
+        QualityCmd::Set { level } => {
+            let (channel, bitrate) = level.pair();
+            (
+                IOTYPE_QUALITY_SET,
+                quality_set_payload(channel, bitrate).to_vec(),
+                IOTYPE_QUALITY_SET_REPLY,
+            )
+        }
+    };
+    robot.send_io(io_type, &payload).await?;
+    let data = wait_for(robot, REPLY_TIMEOUT, |event| match event {
+        Event::IoCtrl { io_type, data } if *io_type == reply_type => Some(data.clone()),
+        _ => None,
+    })
+    .await
+    .context("the robot did not answer the quality request")?;
+    let quality = Quality::decode(&data).context("the quality reply was too short")?;
+
+    let named = |channel, bitrate| match Level::name(channel, bitrate) {
+        Some(name) => format!("{name} (channel {channel}, {bitrate} kbit/s)"),
+        None => format!("channel {channel}, {bitrate} kbit/s"),
+    };
+    println!(
+        "requested {}",
+        named(quality.user_channel, quality.user_bitrate)
+    );
+    println!(
+        "sending   {}",
+        named(quality.ipc_channel, quality.ipc_bitrate)
+    );
+    println!(
+        "result {}, fail_reasons {}{}",
+        quality.result,
+        quality.fail_reasons,
+        if quality.switched() {
+            ", the robot chose a different stream"
+        } else {
+            ""
+        }
+    );
+    Ok(())
+}
+
+/// Wait for the first keyframe and write it out. A keyframe is a complete
+/// IDR, so the file decodes on its own.
+async fn snapshot_cmd(
+    robot: &mut Robot,
+    out: &std::path::Path,
+    jpeg: bool,
+    timeout: u64,
+) -> Result<()> {
+    let start = tokio::time::Instant::now();
+    let frame = wait_for(robot, Duration::from_secs(timeout), |event| match event {
+        Event::Media(Media::Video {
+            data,
+            keyframe: true,
+            ..
+        }) => Some(data.clone()),
+        _ => None,
+    })
+    .await
+    .context("no keyframe arrived")?;
+    std::fs::write(out, &frame).with_context(|| format!("write {}", out.display()))?;
+    println!(
+        "{} ({} bytes, {:?})",
+        out.display(),
+        frame.len(),
+        start.elapsed()
+    );
+    if jpeg {
+        let image = out.with_extension("jpg");
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "hevc", "-i"])
+            .arg(out)
+            .args(["-frames:v", "1", "-y"])
+            .arg(&image)
+            .status()
+            .context("--jpeg needs ffmpeg on PATH")?;
+        anyhow::ensure!(status.success(), "ffmpeg could not decode the keyframe");
+        println!("{}", image.display());
+    }
+    Ok(())
+}
+
+/// Run the event loop for `window`, handing every event to `seen`.
+async fn pump(robot: &mut Robot, window: Duration, mut seen: impl FnMut(Event)) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + window;
+    while let Some(left) = deadline.checked_duration_since(tokio::time::Instant::now()) {
+        let Ok(event) = tokio::time::timeout(left, robot.next_event()).await else {
+            break;
+        };
+        seen(event?);
+    }
+    Ok(())
+}
+
+/// Kilobits per second, by integer arithmetic: bytes x 8 per millisecond.
+fn kbit_per_s(bytes: u64, window: Duration) -> u64 {
+    let millis = window.as_millis().max(1);
+    u64::try_from(u128::from(bytes) * 8 / millis).unwrap_or(u64::MAX)
+}
+
+/// Frames per second with one decimal, also in integers.
+fn fps(frames: u64, window: Duration) -> String {
+    let millis = window.as_millis().max(1);
+    let tenths = u64::try_from(u128::from(frames) * 10_000 / millis).unwrap_or(u64::MAX);
+    format!("{}.{}", tenths / 10, tenths % 10)
+}
+
+fn stats_line(window: StreamStats, elapsed: Duration, total: Duration) -> String {
+    format!(
+        "video {} kbit/s {} fps | audio {} kbit/s | lost {}% ({}/{}) | {}s",
+        kbit_per_s(window.video_bytes, elapsed),
+        fps(window.video_frames, elapsed),
+        kbit_per_s(window.audio_bytes, elapsed),
+        window.loss_percent(),
+        window.video_lost,
+        window.video_sent(),
+        total.as_secs()
+    )
+}
+
+/// The four-line session summary, as `ebo stats` prints it and `ebo stream`
+/// repeats on exit.
+fn stats_summary(stats: StreamStats, elapsed: Duration) -> String {
+    format!(
+        "video     {:>6} kbit/s  {:>6} fps  {} frames\n\
+         audio     {:>6} kbit/s  {:>6} fps  {} frames\n\
+         lost      {}% ({} of {} frames)\n\
+         keyframes {}, resyncs {}",
+        kbit_per_s(stats.video_bytes, elapsed),
+        fps(stats.video_frames, elapsed),
+        stats.video_frames,
+        kbit_per_s(stats.audio_bytes, elapsed),
+        fps(stats.audio_frames, elapsed),
+        stats.audio_frames,
+        stats.loss_percent(),
+        stats.video_lost,
+        stats.video_sent(),
+        stats.keyframes,
+        stats.resyncs
+    )
+}
+
+/// Stream for a while and report what arrived.
+async fn stats_cmd(robot: &mut Robot, seconds: u64) -> Result<()> {
+    let start = tokio::time::Instant::now();
+    pump(robot, Duration::from_secs(seconds), |_| {}).await?;
+    println!("{}", stats_summary(robot.stats(), start.elapsed()));
+    Ok(())
+}
+
+/// Send one `IOCtrl` and print the reply, or listen for a while. The reply
+/// type defaults to the request type + 1, which is the TUTK convention.
+async fn ioctl_cmd(
+    robot: &mut Robot,
+    io_type: Option<u32>,
+    payload: &[u8],
+    listen: Option<u64>,
+    wait: Option<u32>,
+    timeout: u64,
+) -> Result<()> {
+    if let Some(io_type) = io_type {
+        robot.send_io(io_type, payload).await?;
+    }
+
+    if let Some(seconds) = listen {
+        return pump(robot, Duration::from_secs(seconds), |event| {
+            if let Event::IoCtrl { io_type, data } = event {
+                println!("0x{io_type:04x} {}", hex::encode(&data));
+            }
+        })
+        .await;
+    }
+
+    let reply_type = wait
+        .or_else(|| io_type.map(|io_type| io_type + 1))
+        .context("nothing to wait for: pass an IOCtrl type, --wait or --listen")?;
+    let data = wait_for(robot, Duration::from_secs(timeout), |event| match event {
+        Event::IoCtrl { io_type, data } if *io_type == reply_type => Some(data.clone()),
+        _ => None,
+    })
+    .await
+    .with_context(|| format!("no 0x{reply_type:04x} reply"))?;
+    println!("0x{reply_type:04x} {}", hex::encode(&data));
+    Ok(())
+}
+
 async fn stream_cmd(
     robot: &mut Robot,
     commands: &mpsc::Sender<Command>,
@@ -399,7 +760,9 @@ async fn stream_cmd(
     };
     let mut video_frames = 0u64;
     let mut audio_frames = 0u64;
-    let mut last_stats = tokio::time::Instant::now();
+    let started = tokio::time::Instant::now();
+    let mut last_stats = started;
+    let mut last = StreamStats::default();
 
     loop {
         tokio::select! {
@@ -426,6 +789,11 @@ async fn stream_cmd(
                 }
                 Event::Status(Status::Battery(b)) => tracing::info!("battery {}% charge={} {:.2}V", b.percent, b.charge, b.volts),
                 Event::Status(Status::Param { id, value }) => tracing::info!("{id} = {value}"),
+                Event::IoCtrl { io_type, data } => tracing::debug!(
+                    io_type = format!("0x{io_type:04x}"),
+                    payload = %hex::encode(&data),
+                    "IOCtrl reply"
+                ),
                 Event::Quit => break,
                 Event::CommandDone { acknowledged } => {
                     if !acknowledged {
@@ -434,12 +802,20 @@ async fn stream_cmd(
                 }
             }
         }
-        if !quiet && last_stats.elapsed() >= Duration::from_secs(5) {
+        if !quiet && last_stats.elapsed() >= STATS_EVERY {
+            let stats = robot.stats();
+            eprintln!(
+                "{}",
+                stats_line(stats.since(last), last_stats.elapsed(), started.elapsed())
+            );
+            last = stats;
             last_stats = tokio::time::Instant::now();
-            eprintln!("video={video_frames} audio={audio_frames} frames");
         }
     }
     stdout.flush().await?;
+    if !quiet {
+        eprintln!("{}", stats_summary(robot.stats(), started.elapsed()));
+    }
     Ok(())
 }
 
@@ -458,6 +834,7 @@ fn parse_control_line(line: &str) -> std::result::Result<Command, clap::Error> {
             duration_ms,
         },
         StreamCmd::Action { action } => Command::Action(action),
+        StreamCmd::Audio { state } => Command::Audio(state == "on"),
         StreamCmd::Raw { hex } => Command::RawMavlink(hex::decode(hex.trim()).map_err(|e| {
             clap::Error::raw(clap::error::ErrorKind::InvalidValue, format!("{e}\n"))
         })?),

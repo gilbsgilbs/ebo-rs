@@ -28,6 +28,52 @@ pub enum Media {
     Audio { data: Vec<u8>, codec: u8, flags: u8 },
 }
 
+/// Counters for one session's media, as the robot numbered it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamStats {
+    pub video_frames: u64,
+    pub video_bytes: u64,
+    /// Frames the robot sent that never arrived complete, counted from the
+    /// frame-info trailer's own numbering.
+    pub video_lost: u64,
+    pub keyframes: u64,
+    /// Times the assembler dropped back to waiting for a keyframe.
+    pub resyncs: u64,
+    pub audio_frames: u64,
+    pub audio_bytes: u64,
+}
+
+impl StreamStats {
+    /// Difference from an earlier snapshot, for per-window rates.
+    #[must_use]
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            video_frames: self.video_frames.saturating_sub(earlier.video_frames),
+            video_bytes: self.video_bytes.saturating_sub(earlier.video_bytes),
+            video_lost: self.video_lost.saturating_sub(earlier.video_lost),
+            keyframes: self.keyframes.saturating_sub(earlier.keyframes),
+            resyncs: self.resyncs.saturating_sub(earlier.resyncs),
+            audio_frames: self.audio_frames.saturating_sub(earlier.audio_frames),
+            audio_bytes: self.audio_bytes.saturating_sub(earlier.audio_bytes),
+        }
+    }
+
+    /// Frames sent by the robot: those that arrived plus those that did not.
+    #[must_use]
+    pub fn video_sent(self) -> u64 {
+        self.video_frames + self.video_lost
+    }
+
+    /// Share of the robot's video frames that never arrived, in percent.
+    #[must_use]
+    pub fn loss_percent(self) -> u64 {
+        match self.video_sent() {
+            0 => 0,
+            sent => self.video_lost * 100 / sent,
+        }
+    }
+}
+
 #[must_use]
 pub fn codec_name(codec: u8) -> &'static str {
     match codec {
@@ -126,14 +172,101 @@ const IOTYPE_AUDIO_START: u32 = 0x300;
 const IOTYPE_AUDIO_STOP: u32 = 0x301;
 /// EBO user-auth token message; see [`crate::ebo::start_token`].
 const IOTYPE_EBO_USER_AUTH: u32 = 0x9930;
+/// Marks an `IOCtrl` packet: `0x7000` from this client and on a reply,
+/// `0x1000` on one the robot sends unasked.
+const IOCTRL_MAGIC: u16 = 0x7000;
+const IOCTRL_MAGIC_UNSOLICITED: u16 = 0x1000;
 /// EBO stream-start messages, observed in the ROLA app's start sequence.
 const IOTYPE_EBO_STREAM_SETUP: u32 = 0x32a;
 const IOTYPE_EBO_STREAM_GO: u32 = 0x9936;
+
+/// EBO stream-quality control, new generation: set, set reply, get, get
+/// reply. The legacy pair is `0x9906`/`0x9908`.
+pub const IOTYPE_QUALITY_SET: u32 = 0x990a;
+pub const IOTYPE_QUALITY_SET_REPLY: u32 = 0x990b;
+pub const IOTYPE_QUALITY_GET: u32 = 0x990c;
+pub const IOTYPE_QUALITY_GET_REPLY: u32 = 0x990d;
+
+/// The robot's view of the stream, from a quality get or set reply: what the
+/// client asked for, what the robot is sending, and how it answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quality {
+    pub user_channel: i32,
+    pub user_bitrate: i32,
+    pub ipc_channel: i32,
+    pub ipc_bitrate: i32,
+    pub result: i32,
+    pub fail_reasons: i32,
+    pub resp_type: i32,
+}
+
+impl Quality {
+    /// Read the 28-byte reply: seven little-endian `i32`.
+    #[must_use]
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        let mut field = data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(i32::from_le_bytes);
+        Some(Self {
+            user_channel: field.next()?,
+            user_bitrate: field.next()?,
+            ipc_channel: field.next()?,
+            ipc_bitrate: field.next()?,
+            result: field.next()?,
+            fail_reasons: field.next()?,
+            resp_type: field.next()?,
+        })
+    }
+
+    /// Whether the robot is sending something other than what was asked for.
+    #[must_use]
+    pub fn switched(self) -> bool {
+        self.ipc_channel != self.user_channel || self.ipc_bitrate != self.user_bitrate
+    }
+}
+
+/// Payload of a quality set: channel, bitrate, then 1.
+#[must_use]
+pub fn quality_set_payload(channel: i32, bitrate: i32) -> [u8; 12] {
+    let mut payload = [0u8; 12];
+    payload[0..4].copy_from_slice(&channel.to_le_bytes());
+    payload[4..8].copy_from_slice(&bitrate.to_le_bytes());
+    payload[8..12].copy_from_slice(&1i32.to_le_bytes());
+    payload
+}
 
 /// How long to wait for the first video frame before re-sending the
 /// stream-start sequence, and how many times to try.
 const START_RETRY_AFTER: Duration = Duration::from_secs(3);
 const START_ATTEMPTS: u32 = 4;
+
+/// What an AV session produces: media, or the robot's reply to an `IOCtrl`.
+#[derive(Debug, Clone)]
+pub enum AvEvent {
+    Media(Media),
+    IoCtrl { io_type: u32, data: Vec<u8> },
+}
+
+/// Read an inbound `IOCtrl`: [`msg_iocontrol`]'s layout. Media chunks share
+/// the `0x0c` header, so the marker at `[16..18]` is what separates them --
+/// without it, a chunk whose media kind is unknown reads as a huge `IOCtrl`.
+fn parse_ioctrl(payload: &[u8]) -> Option<(u32, &[u8])> {
+    // Flags bit 3 marks a long media header, never an IOCtrl.
+    if payload.len() < 40 || payload[0] != 0x0c || payload[1] & 0x08 != 0 {
+        return None;
+    }
+    let marker = u16::from_le_bytes([payload[16], payload[17]]);
+    if marker != IOCTRL_MAGIC && marker != IOCTRL_MAGIC_UNSOLICITED {
+        return None;
+    }
+    let declared = usize::try_from(u32::from_le_bytes(payload[24..28].try_into().ok()?)).ok()?;
+    let body = payload.get(40..40 + declared.checked_sub(4)?)?;
+    let io_type = u32::from_le_bytes(payload[36..40].try_into().ok()?);
+    Some((io_type, body))
+}
 
 struct MediaChunk<'a> {
     kind: u8,
@@ -196,7 +329,10 @@ pub struct AvSession {
     start_token: Option<Vec<u8>>,
     start_sent_at: Instant,
     start_attempts: u32,
-    video_frames: u64,
+    /// False once the client has muted the feed, so a stream-start re-send
+    /// does not quietly turn the microphone back on.
+    audio_wanted: bool,
+    stats: StreamStats,
     /// Set once the "no video" warning has been emitted, so it is said once.
     reported_no_video: bool,
 }
@@ -233,7 +369,8 @@ impl AvSession {
             start_token: start_token.map(<[u8]>::to_vec),
             start_sent_at: Instant::now(),
             start_attempts: 0,
-            video_frames: 0,
+            audio_wanted: true,
+            stats: StreamStats::default(),
             reported_no_video: false,
         };
         session.send_start_sequence().await?;
@@ -249,7 +386,7 @@ impl AvSession {
     /// # Errors
     /// Returns an error if the IOTC packets cannot be sent.
     pub async fn resend_start_if_no_video(&mut self) -> Result<()> {
-        if self.video_frames > 0 || self.start_sent_at.elapsed() < START_RETRY_AFTER {
+        if self.stats.video_frames > 0 || self.start_sent_at.elapsed() < START_RETRY_AFTER {
             return Ok(());
         }
         if self.start_attempts >= START_ATTEMPTS {
@@ -289,6 +426,30 @@ impl AvSession {
         Ok(())
     }
 
+    /// Start or stop the robot's audio feed.
+    ///
+    /// # Errors
+    /// Returns an error if the `IOCtrl` cannot be sent.
+    pub async fn audio(&mut self, on: bool) -> Result<()> {
+        self.audio_wanted = on;
+        let io_type = if on {
+            IOTYPE_AUDIO_START
+        } else {
+            IOTYPE_AUDIO_STOP
+        };
+        self.send_io(io_type, &[0u8; 8]).await
+    }
+
+    /// Media counters for this session.
+    #[must_use]
+    pub fn stats(&self) -> StreamStats {
+        StreamStats {
+            video_lost: self.video.lost,
+            resyncs: self.video.resyncs,
+            ..self.stats
+        }
+    }
+
     /// Send the periodic AV keepalive.
     ///
     /// # Errors
@@ -312,7 +473,7 @@ impl AvSession {
     ///
     /// # Errors
     /// Returns an error if the IOTC channel fails.
-    pub async fn next_media(&mut self) -> Result<Media> {
+    pub async fn next_event(&mut self) -> Result<AvEvent> {
         loop {
             let payload = self.rx.recv().await?;
             tracing::trace!(
@@ -324,8 +485,24 @@ impl AvSession {
                 continue;
             }
             self.ack_av_control(&payload).await?;
-            if let Some(media) = self.handle_media(&payload).await? {
-                return Ok(media);
+            if let Some(chunk) = MediaChunk::parse(&payload) {
+                if let Some(media) = self.handle_chunk(&chunk).await? {
+                    return Ok(AvEvent::Media(media));
+                }
+                continue;
+            }
+            if let Some((io_type, data)) = parse_ioctrl(&payload) {
+                return Ok(AvEvent::IoCtrl {
+                    io_type,
+                    data: data.to_vec(),
+                });
+            }
+            if payload[0] == 0x0c {
+                tracing::debug!(
+                    len = payload.len(),
+                    payload = %hex::encode(&payload[..payload.len().min(64)]),
+                    "AV data packet this client does not parse"
+                );
             }
             let magic = u16::from_le_bytes([payload[0], payload[1]]);
             if matches!(magic, 0x2100 | 0x7000 | 0x1000 | 0x000c | 0x0009) {
@@ -355,23 +532,26 @@ impl AvSession {
         self.send_io(IOTYPE_IPCAM_START, &[0u8; 8]).await?;
         tokio::time::sleep(GAP).await;
         self.send_io(IOTYPE_EBO_STREAM_GO, &[0u8; 8]).await?;
-        tokio::time::sleep(GAP).await;
-        self.send_io(IOTYPE_AUDIO_START, &[0u8; 8]).await?;
+        if self.audio_wanted {
+            tokio::time::sleep(GAP).await;
+            self.send_io(IOTYPE_AUDIO_START, &[0u8; 8]).await?;
+        }
         self.send_av_heartbeat().await?;
         Ok(())
     }
 
-    /// Handle one media payload: audio frames arrive whole, video is
+    /// Handle one media chunk: audio frames arrive whole, video is
     /// reassembled across chunks.
-    async fn handle_media(&mut self, payload: &[u8]) -> Result<Option<Media>> {
-        let Some(chunk) = MediaChunk::parse(payload) else {
-            return Ok(None);
-        };
+    async fn handle_chunk(&mut self, chunk: &MediaChunk<'_>) -> Result<Option<Media>> {
         if chunk.kind == CHANNEL_AUDIO {
-            return Ok(audio_frame(&chunk));
+            let audio = audio_frame(chunk);
+            if let Some(Media::Audio { data, .. }) = &audio {
+                self.stats.audio_frames += 1;
+                self.stats.audio_bytes += data.len() as u64;
+            }
+            return Ok(audio);
         }
         tracing::trace!(
-            len = payload.len(),
             kind = format!("0x{:02x}", chunk.kind),
             seq = chunk.seq,
             total = chunk.total,
@@ -385,9 +565,11 @@ impl AvSession {
             self.seq_recv_pkt1 = chunk.seq;
             self.send_ack_counters(unix_millis()).await?;
         }
-        let media = self.video.push(&chunk);
-        if media.is_some() {
-            self.video_frames += 1;
+        let media = self.video.push(chunk);
+        if let Some(Media::Video { data, keyframe, .. }) = &media {
+            self.stats.video_frames += 1;
+            self.stats.video_bytes += data.len() as u64;
+            self.stats.keyframes += u64::from(*keyframe);
         }
         Ok(media)
     }
@@ -517,7 +699,7 @@ fn msg_iocontrol(io_type: u32, data: &[u8], av_seq: u32, io_seq: u16) -> Vec<u8>
     b[0..2].copy_from_slice(&0x000cu16.to_le_bytes());
     b[2..4].copy_from_slice(&0x000du16.to_le_bytes());
     b[4..8].copy_from_slice(&av_seq.to_le_bytes());
-    b[16..18].copy_from_slice(&0x7000u16.to_le_bytes());
+    b[16..18].copy_from_slice(&IOCTRL_MAGIC.to_le_bytes());
     b[18..20].copy_from_slice(&io_seq.to_le_bytes());
     b[20..24].copy_from_slice(&1u32.to_le_bytes());
     b[24..28].copy_from_slice(
@@ -625,7 +807,13 @@ struct VideoAssembler {
     /// True once a complete keyframe has been assembled. P-frames are only
     /// emitted while this holds; a gap clears it.
     synced: bool,
+    lost: u64,
+    resyncs: u64,
 }
+
+/// Largest frame gap counted as loss. A reordered or restarted counter would
+/// otherwise read as billions of missing frames.
+const MAX_PLAUSIBLE_GAP: u64 = 300;
 
 impl VideoAssembler {
     /// Add a video chunk, returning a frame once one is complete.
@@ -678,9 +866,12 @@ impl VideoAssembler {
         // it references was lost, which the trailer's counter is the only way
         // to see: audio shares the chunk sequence, so a gap there says nothing.
         let number = frame_number(&data[data.len() - FRAME_INFO_LEN..]);
-        let lost = self.next_frame.is_some_and(|expected| number != expected);
+        let missing = self
+            .next_frame
+            .map_or(0, |expected| u64::from(number.wrapping_sub(expected)));
+        self.lost += missing.min(MAX_PLAUSIBLE_GAP);
         self.next_frame = Some(number.wrapping_add(1));
-        if lost && !keyframe {
+        if missing > 0 && !keyframe {
             tracing::debug!(number, "AV frame lost; waiting for a keyframe");
             self.desync();
             return None;
@@ -699,6 +890,7 @@ impl VideoAssembler {
     fn desync(&mut self) {
         self.frame.clear();
         self.active = false;
+        self.resyncs += u64::from(self.synced);
         self.synced = false;
     }
 }
@@ -781,6 +973,39 @@ mod tests {
 
     /// Build a media payload with either header size.
     /// `flags` bit 0 marks the last chunk, bit 3 selects the long header.
+    /// The live reply captured from the robot: medium, not auto-switched.
+    #[test]
+    fn quality_reply_is_decoded() {
+        let bytes =
+            hex::decode("03000000dc05000003000000dc050000010000000000000000000000").expect("hex");
+        let quality = Quality::decode(&bytes).expect("quality");
+        assert_eq!(quality.user_channel, 3);
+        assert_eq!(quality.user_bitrate, 1500);
+        assert_eq!(quality.result, 1);
+        assert!(!quality.switched());
+        assert_eq!(Quality::decode(&bytes[..12]), None);
+        assert_eq!(quality_set_payload(3, 768)[4..8], 768i32.to_le_bytes());
+    }
+
+    /// An `IOCtrl` this client builds must read back as one, with the body cut
+    /// to the declared length rather than to the end of the datagram.
+    #[test]
+    fn ioctrl_round_trips() {
+        let mut packet = msg_iocontrol(0x990c, &[1, 2, 3, 4], 7, 9);
+        packet.extend_from_slice(&[0xff; 8]); // trailing padding
+        let (io_type, data) = parse_ioctrl(&packet).expect("IOCtrl");
+        assert_eq!(io_type, 0x990c);
+        assert_eq!(data, &[1, 2, 3, 4]);
+
+        let long_header = media_payload(CHANNEL_VIDEO, 0x09, 1, 1, 0, &[0u8; 40]);
+        assert!(parse_ioctrl(&long_header).is_none());
+        assert!(parse_ioctrl(&[0x0c, 0x00]).is_none());
+        // A length the datagram cannot hold is not an IOCtrl.
+        let mut short = msg_iocontrol(0x9937, &[0; 4], 1, 1);
+        short[24] = 0xff;
+        assert!(parse_ioctrl(&short).is_none());
+    }
+
     fn media_payload(
         kind: u8,
         flags: u8,

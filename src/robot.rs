@@ -8,7 +8,7 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, interval};
 
 use crate::config::Config;
 use crate::ebo::mavlink;
-use crate::tutk::av::{AvSession, Media};
+use crate::tutk::av::{AvEvent, AvSession, Media};
 use crate::tutk::iotc::Iotc;
 use crate::tutk::rdt::RdtChannel;
 
@@ -50,6 +50,9 @@ pub enum Command {
     Action(Action),
     /// Send raw `MAVLink` bytes over `RDT`.
     RawMavlink(Vec<u8>),
+    /// Start or stop the robot's audio feed. Reports no `CommandDone`: an AV
+    /// `IOCtrl` is not acknowledged.
+    Audio(bool),
     /// Ask the event loop to stop.
     Quit,
 }
@@ -122,8 +125,9 @@ impl Action {
         Some(match self {
             Self::EyesOn => ("display", "enable", 1.0),
             Self::EyesOff => ("display", "enable", 0.0),
-            Self::NightOn => ("video", "night_vision", 1.0),
-            Self::NightOff => ("video", "night_vision", 0.0),
+            // video-night_vision is 0 auto, 1 day, 2 night.
+            Self::NightOn => ("video", "night_vision", 2.0),
+            Self::NightOff => ("video", "night_vision", 1.0),
             Self::AvoidOn => ("control", "auto_avoidance", 1.0),
             Self::AvoidOff => ("control", "auto_avoidance", 0.0),
             Self::FallOn => ("control", "fallarrest", 1.0),
@@ -177,6 +181,11 @@ pub enum Event {
     Media(Media),
     /// A decoded status message from the control channel.
     Status(mavlink::Status),
+    /// The robot's reply to an AV `IOCtrl`.
+    IoCtrl {
+        io_type: u32,
+        data: Vec<u8>,
+    },
     /// A command finished. `acknowledged` is false when the robot never
     /// confirmed the frames, which means the command had no effect.
     CommandDone {
@@ -303,7 +312,10 @@ impl Robot {
                         return Ok(event);
                     }
                 }
-                media = self.av.next_media() => return Ok(Event::Media(media?)),
+                event = self.av.next_event() => return Ok(match event? {
+                    AvEvent::Media(media) => Event::Media(media),
+                    AvEvent::IoCtrl { io_type, data } => Event::IoCtrl { io_type, data },
+                }),
                 status = self.rdt.recv(Duration::from_millis(500)) => {
                     if let Some(payload) = status?
                         && let Some(event) = decode_status(&payload)
@@ -313,6 +325,20 @@ impl Robot {
                 }
             }
         }
+    }
+
+    /// Media counters for this session.
+    #[must_use]
+    pub fn stats(&self) -> crate::tutk::av::StreamStats {
+        self.av.stats()
+    }
+
+    /// Send an AV `IOCtrl`; the reply arrives as [`Event::IoCtrl`].
+    ///
+    /// # Errors
+    /// Returns an error if the packet cannot be sent.
+    pub async fn send_io(&mut self, io_type: u32, data: &[u8]) -> Result<()> {
+        self.av.send_io(io_type, data).await
     }
 
     /// Stop the streams and release the robot's session, stopping the motors
@@ -436,6 +462,10 @@ impl Robot {
                 self.rdt.send(&mavlink::motor_frame(0.0, 0.0)).await?;
             }
             Command::RawMavlink(bytes) => self.rdt.send(&bytes).await?,
+            Command::Audio(on) => {
+                self.av.audio(on).await?;
+                return Ok(None);
+            }
             Command::Move {
                 forward,
                 turn,

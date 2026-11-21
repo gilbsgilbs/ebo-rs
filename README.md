@@ -9,17 +9,21 @@ external SDK is required at runtime.
 | Capability | State |
 |------------|-------|
 | Video | H.265 848x480, Annex-B on stdout |
-| Audio in (microphone) | G.711 A-law, listen-only |
+| Audio in (microphone) | G.711 A-law, listen-only; `audio off`/`audio on` stop and restart the feed |
 | Audio out (speaker) | Not implemented |
-| Volume control | Not implemented; no parameter name is known |
+| Volume control | Not implemented |
+| Still image | `ebo snapshot`, the first keyframe, with an optional JPEG through `ffmpeg` |
+| Stream quality | `ebo quality get` / `ebo quality set auto\|high\|medium\|low` |
+| Throughput and loss | `ebo stats`, and a summary at the end of `ebo stream` |
 | Drive | Forward/back and turn, as timed pulses; the robot confirms every frame |
 | Dock | `action dock`; the robot searches for the station and parks itself, about 15 s |
 | Undock | A short forward pulse, not a firmware command |
-| Night vision / IR | `action night-on`/`night-off`; accepted by the robot |
+| Night vision / IR | `action night-on` (night) / `action night-off` (day); accepted by the robot |
 | Eyes, obstacle avoidance, fall arrest, patrol, sleep | Parameter writes, accepted by the robot |
 | Scheduled patrols | Not implemented; only patrol on/off |
 | Status | Battery percent, charging flag, pack voltage |
-| Wi-Fi signal | Not available on the control channel |
+| Wi-Fi signal | Not available: no LAN mechanism exists on this model |
+| Obstacle telemetry | Not available: nothing on the control channel reports an obstacle |
 | Credential discovery | UDP 9989 + TCP 9990, untested (see *Validation status*) |
 
 "Accepted by the robot" means the write was delivered and echoed back; the
@@ -30,7 +34,7 @@ where *Validation status* says so.
 | Layer | What it does |
 |-------|--------------|
 | `tutk::iotc` | LAN discovery (`0x0601`/`0x0401`), session setup, datagram transform, data/keepalive framing; broadcast plus a high-port scan of the configured address or of every LAN neighbour |
-| `tutk::av` | Plaintext AV login, `IOCtrl` commands, stream-start sequence, H.265 + G.711 frame reassembly, AV acknowledgements |
+| `tutk::av` | Plaintext AV login, `IOCtrl` commands and replies, stream-start sequence, H.265 + G.711 frame reassembly, AV acknowledgements |
 | `tutk::rdt` | RDT packet layer used for `MAVLink` control/status |
 | `ebo::mavlink` | `MAVLink` v1/v2 frame scanning, plus the EBO's motor, parameter, dock, battery and credential messages |
 | `ebo::discover` | Local credential discovery: UDP 9989 announcement + `MAVLink` `UID_REQUEST` over TCP 9990 |
@@ -141,6 +145,18 @@ ebo action sleep
 # Raw MAVLink (hex) over RDT, for debugging
 ebo raw-mavlink fe0c000000...
 
+# AV IOCtrl: send one and print the reply, or watch what the robot sends
+ebo ioctl 0x990c
+ebo ioctl --listen 30
+
+# One still image, and the video quality the robot sends
+ebo snapshot --out shot.h265 --jpeg
+ebo quality get
+ebo quality set low
+
+# Throughput, frame rate and loss
+ebo stats --seconds 15
+
 # Video: raw H.265 Annex-B on stdout, commands on stdin
 ebo stream > /tmp/ebo.h265
 ```
@@ -150,6 +166,7 @@ ebo stream > /tmp/ebo.h265
 ```
 move <forward> <turn> [milliseconds]   # both axes in -1..=1, negatives allowed
 action <name>
+audio on|off                           # start or stop the robot's microphone feed
 raw <hex>                              # a MAVLink frame, for probing
 stop
 quit
@@ -295,8 +312,10 @@ Verified on hardware:
 * plaintext AV login and the `0x32a`/`0x1ff`/`0x9936`/`0x300` start sequence
   with no `start_token`, i.e. without the `0x9930` message;
 * 848x480 HEVC decoded by `ffmpeg` with zero errors -- 289 frames in a 22 s
-  session that included two turns -- and G.711 audio. Roughly half the robot's
-  30 fps is lost to Wi-Fi and dropped rather than passed on broken;
+  session that included two turns -- and G.711 audio. The robot numbers about
+  35 frames a second and 44-58% of them never arrive; `ebo stats` counts that
+  from the frame-info trailer, and the lost frames are dropped rather than
+  passed on broken;
 * control: the robot acknowledges every RDT data packet it accepts, and echoes
   back every parameter write;
 * motion: a 900 ms turn in place changes the camera view (11-20 dB PSNR
@@ -306,6 +325,15 @@ Verified on hardware:
   after the command, and the routine also completes once the client has
   disconnected;
 * battery percent, charging flag and pack voltage (4.10 V at 90%);
+* AV `IOCtrl` replies: the robot answers `0x990c` with a 28-byte stream-quality
+  report and sends `0x0040` and `0x9937` unasked. The standard TUTK requests
+  `0x322`, `0x325`, `0x344` and `0x330` draw no reply at all, so Wi-Fi status
+  and device info are not available that way;
+* stream statistics: a 20 s session reported 391 video frames, which is exactly
+  what `ffprobe` counted in the captured file. 44% of the frames the robot
+  numbered never arrived (310 of 701), measured from the frame-info counter;
+* `ebo snapshot`: an 848x480 keyframe written 4.4 s after the command, decoded
+  to JPEG with the full luma range;
 * session release, and discovery under repetition: six consecutive runs 15 s
   apart all found the robot, in 3-11 s.
 
@@ -345,9 +373,15 @@ are logged with their payload, or `RUST_LOG=trace` for packet-level logs.
   free either: after a batch of writes with invented names and values, the
   robot stopped answering discovery on every UDP port while still replying to
   ping, and needed a power cycle.
-* No Wi-Fi signal or other link status: the control channel carries only the
-  battery message, a 2-byte state message and a 20-byte message that are not
-  decoded.
+* No Wi-Fi signal or other link status. The control channel carries only the
+  battery message, a 2-byte heartbeat that tracks the dock, and a 20-byte
+  message whose known bits are charge-task and battery-empty flags. The TUTK
+  `GETWIFI` request draws no reply, and the vendor app has no LAN path for it
+  either -- its signal reading comes from a cloud response, which this client
+  will not use.
+* No obstacle telemetry, so "drive until something is in the way" cannot be
+  built. The robot's own `control-auto_avoidance` setting is the only stopping
+  mechanism, and its effect is unverified.
 * Scheduled or autonomous patrol rounds are not implemented; only the patrol
   on/off parameter.
 * Some firmware may require the optional `0x9930` message; without a
