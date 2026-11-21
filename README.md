@@ -160,10 +160,9 @@ valid values rather than silently clamped. `ebo status` exits non-zero if the
 robot connects but reports no status, and a command the robot never
 acknowledges is an error rather than a silent no-op.
 
-Only one client can use the robot at a time. While it holds a session the robot
-stops answering discovery altogether, for over a minute after the client
-leaves, so back-to-back runs fail at discovery rather than at login. Stop any
-other TUTK client before running `ebo`.
+Only one client can use the robot at a time, so stop any other TUTK client
+before running `ebo`. Back-to-back runs are fine otherwise: six consecutive
+`ebo status` runs 15 seconds apart all connected, taking 3-11 seconds each.
 
 `ebo` releases its session on exit, but the robot still reserves its video
 encoder for a while afterwards. Measured on the validated unit: reconnecting
@@ -236,9 +235,16 @@ A few pieces are implemented here rather than pulled from a crate:
 
 * **TUTK IOTC/AV/RDT.** These are closed protocols with no Rust implementation;
   the public go2rtc client is a protocol reference.
-* **The EBO `MAVLink` dialect.** It is a private dialect (messages 16/17, 200,
-  202, 207, 229). A general `mavlink` crate would need a generated dialect for
-  six small messages; the local builders are validated against known frames.
+* **The EBO `MAVLink` dialect.** It is private (messages 16/17, 200, 202, 207,
+  228, 229). The `mavlink` crate would need a generated dialect for seven small
+  messages; the local builders are validated against known frames.
+* **Packet layouts, by hand rather than with `binrw`, `deku` or `zerocopy`.**
+  The wire structs are sparse and offset-addressed -- the AV login writes at
+  offsets 0, 2, 16, 18, 20, 24, 281, 538 and up in a 570-byte buffer -- so a
+  declarative struct needs hand-counted padding between the fields, which is
+  easier to get wrong than the offsets themselves. The login also overlaps two
+  fields deliberately (`identity` at +24 overwrites the tail of the random id
+  at 20..28), which a derive cannot express.
 
 ## Protocol notes
 
@@ -248,10 +254,9 @@ A few pieces are implemented here rather than pulled from a crate:
   port), then exchanges `0x0407`/`0x0408` data packets. Header byte 15 selects
   DTLS (`1`) or plaintext AV/RDT (`0`); the EBO SE uses `0`. Datagrams use
   TUTK's fixed `Charlie is the designer of P2P!!` transform (public
-  obfuscation, not encryption). Broadcast is often filtered, so the client also
-  tries a directed broadcast per interface (taken from the interface list, not
-  from a route lookup, so it works with no default route), ARP, a unicast sweep
-  of the local `/24`, and a high-port scan when `robot_ip` is set.
+  obfuscation, not encryption). The robot never answers the classic port
+  32761, so discovery is a scan of the dynamic port range: of `robot_ip` when
+  set, otherwise of each live host on the local subnet.
 * **AV**: a DTLS `ClientHello` probe (a fixed 75-byte message with a fresh
   random; the firmware answers with a debug string rather than a handshake, so
   no DTLS session is ever established), then a 570/572-byte plaintext login whose
@@ -279,20 +284,22 @@ drives `move` and `action` commands over stdin, with the video decoded by
 
 Verified on hardware:
 
-* discovery by port scan -- 3 s with `robot_ip` set, 7 s over 14 LAN
+* discovery by port scan -- 3-11 s with `robot_ip` set, ~7 s over 14 LAN
   neighbours without it. The robot was probed directly on port 32761 and never
   answered, so the classic TUTK port is not a fallback;
 * plaintext AV login and the `0x32a`/`0x1ff`/`0x9936`/`0x300` start sequence
   with no `start_token`, i.e. without the `0x9930` message;
-* 848x480 HEVC decoded by `ffmpeg` with zero errors, and G.711 audio;
+* 848x480 HEVC decoded by `ffmpeg` with zero errors -- 289 frames in a 22 s
+  session that included two turns -- and G.711 audio. Roughly half the robot's
+  30 fps is lost to Wi-Fi and dropped rather than passed on broken;
 * control: the robot acknowledges every RDT data packet it accepts, and echoes
   back every parameter write;
 * motion: a 900 ms turn in place changes the camera view (11-20 dB PSNR
   between frames, against 36 dB while stationary);
 * `action dock`: the robot drove back to its dock unaided and charging resumed;
 * battery percent, charging flag and pack voltage (4.10 V at 90%);
-* session release, and the robot's behaviour when one is still open: it stops
-  answering discovery for over a minute.
+* session release, and discovery under repetition: six consecutive runs 15 s
+  apart all found the robot, in 3-11 s.
 
 Verified locally, without a robot:
 
@@ -321,10 +328,9 @@ are logged with their payload, or `RUST_LOG=trace` for packet-level logs.
 
 * **LAN only.** No TUTK master server, relay, NAT traversal, cloud account or
   remote access.
-* One session at a time. The robot stops answering discovery while a session is
-  open and for over a minute after it closes, so back-to-back runs fail at
-  discovery. Repeated quick reconnections also cost video until the robot frees
-  its encoder.
+* One session at a time. Repeated quick reconnections cost video: the session
+  logs in and carries audio and status, but no video until the robot frees its
+  encoder (~45 s).
 * Audio is listen-only; there is no speaker output and no volume control. The
   robot echoes any parameter name back, including ones it does not have, so
   guessing a volume parameter cannot be validated. Probing with `raw` is not
