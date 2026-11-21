@@ -12,18 +12,21 @@ use crate::tutk::av::{AvSession, Media};
 use crate::tutk::iotc::Iotc;
 use crate::tutk::rdt::RdtChannel;
 
-/// How often the event loop does its housekeeping: stepping a timed command,
-/// sending keepalives and retrying the stream start.
-///
-/// One ticker rather than several keeps the number of `select!` branches down.
-/// Every branch that loses the race is a cancelled future, and `next_media` is
-/// only safely cancellable between packets.
+/// Housekeeping interval: timed commands, keepalives, stream-start retries.
+/// One ticker rather than several keeps the `select!` branches -- and so the
+/// futures cancelled on each loop -- to a minimum.
 const TICK: Duration = Duration::from_millis(50);
 
 /// The robot stops driving unless motor frames keep arriving, so a timed move
 /// repeats its frame every tick.
 const AV_KEEPALIVE: Duration = Duration::from_secs(10);
 const RDT_KEEPALIVE: Duration = Duration::from_secs(1);
+
+/// How long a command waits for the robot's acknowledgement before it is
+/// reported as not delivered, and how many unacknowledged frames are allowed
+/// before the client says the control channel is being ignored.
+const ACK_TIMEOUT: Duration = Duration::from_secs(2);
+const UNACKED_CONTROL_WARN: u64 = 8;
 
 /// `dock` is a repeated command rather than a single one, matching the app.
 const DOCK_FRAMES: u32 = 5;
@@ -174,20 +177,33 @@ pub enum Event {
     Media(Media),
     /// A decoded status message from the control channel.
     Status(mavlink::Status),
-    CommandDone,
+    /// A command finished. `acknowledged` is false when the robot never
+    /// confirmed the frames, which means the command had no effect.
+    CommandDone {
+        acknowledged: bool,
+    },
     Quit,
 }
 
 /// A command that takes time, stepped by the event loop instead of blocking it.
 enum Pending {
     /// Repeat a motor frame until `until`, then send a zero frame.
-    Motion { forward: f32, turn: f32, until: Instant },
+    Motion {
+        forward: f32,
+        turn: f32,
+        until: Instant,
+    },
     /// Send `frame` `left` more times, `every` apart.
     Repeat {
         frame: Vec<u8>,
         left: u32,
         every: Duration,
         next: Instant,
+    },
+    /// All frames sent; waiting for the robot to acknowledge one of them.
+    Confirm {
+        deadline: Instant,
+        acked_before: u64,
     },
 }
 
@@ -200,6 +216,9 @@ pub struct Robot {
     pending: Option<Pending>,
     last_av_keepalive: Instant,
     last_rdt_keepalive: Instant,
+    reported_dead_control: bool,
+    /// Acknowledgement count when the current command started.
+    acked_before_command: u64,
 }
 
 impl Robot {
@@ -249,6 +268,8 @@ impl Robot {
                 pending: None,
                 last_av_keepalive: now,
                 last_rdt_keepalive: now,
+                reported_dead_control: false,
+                acked_before_command: 0,
             },
             cmd_tx,
         ))
@@ -289,11 +310,9 @@ impl Robot {
 
     /// Stop the streams, zero the motors and release the robot's session.
     ///
-    /// Call this before dropping the robot. The robot serves one session at a
-    /// time and does not notice a client that simply stops talking: stale
-    /// sessions accumulate and it stops serving video after a few reconnects.
-    /// It also guarantees the motors are stopped even if a timed move was
-    /// interrupted.
+    /// Call this before dropping the robot: it serves one session at a time and
+    /// does not notice a client that just stops talking, so stale sessions cost
+    /// the next run its video.
     ///
     /// # Errors
     /// Returns an error if the shutdown packets cannot be sent.
@@ -316,7 +335,24 @@ impl Robot {
             self.rdt.hello().await?;
         }
         self.av.resend_start_if_no_video().await?;
+        self.warn_if_control_is_ignored();
         self.step_pending(now).await
+    }
+
+    /// Warn when the robot acknowledges none of the control frames sent, which
+    /// otherwise looks like success: every command still "completes".
+    fn warn_if_control_is_ignored(&mut self) {
+        if !self.reported_dead_control
+            && self.rdt.acknowledged() == 0
+            && self.rdt.unacknowledged() >= UNACKED_CONTROL_WARN
+        {
+            self.reported_dead_control = true;
+            tracing::warn!(
+                sent = self.rdt.unacknowledged(),
+                "the robot is not acknowledging any control frame; commands are \
+                 reaching its transport but not its application, so they have no effect"
+            );
+        }
     }
 
     async fn step_pending(&mut self, now: Instant) -> Result<Option<Event>> {
@@ -348,19 +384,41 @@ impl Robot {
                 *next = now + *every;
                 (frame.clone(), *left == 0)
             }
+            Pending::Confirm {
+                deadline,
+                acked_before,
+            } => {
+                let (deadline, acked_before) = (*deadline, *acked_before);
+                return Ok(self.confirm(now, deadline, acked_before));
+            }
         };
         if done {
-            self.pending = None;
+            self.pending = Some(Pending::Confirm {
+                deadline: now + ACK_TIMEOUT,
+                acked_before: self.acked_before_command,
+            });
         }
         self.rdt.send(&frame).await?;
-        Ok(done.then_some(Event::CommandDone))
+        Ok(None)
     }
 
-    /// Begin a command. Returns `Some(Event::CommandDone)` for commands that
-    /// finish immediately, and `None` for timed ones, which report through
-    /// [`Robot::step_pending`] once they are done.
+    /// A command is done once the robot has acknowledged at least one of its
+    /// frames. One ack is enough: a timed move sends many, and the point is
+    /// whether the robot accepted the command at all.
+    fn confirm(&mut self, now: Instant, deadline: Instant, acked_before: u64) -> Option<Event> {
+        let acknowledged = self.rdt.acknowledged() > acked_before;
+        if acknowledged || now >= deadline {
+            self.pending = None;
+            return Some(Event::CommandDone { acknowledged });
+        }
+        None
+    }
+
+    /// Begin a command. Every command reports through [`Robot::step_pending`]
+    /// once its frames are sent and acknowledged.
     async fn start_command(&mut self, cmd: Command) -> Result<Option<Event>> {
         let now = Instant::now();
+        self.acked_before_command = self.rdt.acknowledged();
         match cmd {
             Command::Quit => return Ok(Some(Event::Quit)),
             Command::Stop => {
@@ -405,15 +463,17 @@ impl Robot {
                 }
             }
         }
-        Ok(Some(Event::CommandDone))
+        self.pending = Some(Pending::Confirm {
+            deadline: now + ACK_TIMEOUT,
+            acked_before: self.acked_before_command,
+        });
+        Ok(None)
     }
 }
 
-/// Decode the first status message in an RDT payload.
-///
-/// Frames this client does not understand are logged rather than dropped
-/// without trace: the robot sends more of its dialect than is decoded here, and
-/// `RUST_LOG=debug` is how the next sensor gets identified.
+/// Decode the first status message in an RDT payload. Frames this client does
+/// not decode are logged at debug with their payload, which is how the next
+/// sensor gets identified.
 fn decode_status(payload: &[u8]) -> Option<Event> {
     for frame in mavlink::frames(payload) {
         if let Some(status) = mavlink::Status::decode(&frame) {
@@ -422,6 +482,7 @@ fn decode_status(payload: &[u8]) -> Option<Event> {
         tracing::debug!(
             msgid = frame.msgid,
             len = frame.payload.len(),
+            payload = %hex::encode(frame.payload),
             "unhandled MAVLink message"
         );
     }

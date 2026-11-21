@@ -12,6 +12,8 @@ pub const MSG_COMMAND: u8 = 200;
 pub const MSG_MOTOR: u8 = 202;
 pub const MSG_BATTERY_STATUS: u32 = 207;
 pub const MSG_PARAM_SET: u8 = 229;
+/// The robot's reply to a `MSG_PARAM_SET`, echoing the stored value.
+pub const MSG_PARAM_VALUE: u32 = 228;
 
 /// CRC extras, one per message, as defined by the dialect.
 const CRC_UID_REQUEST: u8 = 37;
@@ -173,20 +175,28 @@ pub fn uid_request_frame(user_id: &str) -> Vec<u8> {
 pub const CMD_DOCK: u16 = 40154;
 
 /// Battery/status parsed from an inbound `MAVLink` stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The 18-byte payload is four `f32`s then two bytes; the second and third
+/// `f32` are not identified.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BatteryStatus {
     pub percent: u8,
+    /// Non-zero while charging.
     pub charge: u8,
+    /// Pack voltage.
+    pub volts: f32,
 }
 
-/// A status message from the robot's control channel.
-///
-/// The robot sends more messages than this; unrecognized ids are reported by
-/// the caller rather than dropped silently, and each one that becomes useful
-/// gets a variant here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A status message from the robot's control channel. Ids without a variant
+/// here are logged by the caller rather than dropped silently.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Status {
     Battery(BatteryStatus),
+    /// A parameter's value, sent in reply to every parameter write.
+    Param {
+        id: String,
+        value: f32,
+    },
 }
 
 impl Status {
@@ -195,15 +205,24 @@ impl Status {
     #[must_use]
     pub fn decode(frame: &Frame<'_>) -> Option<Self> {
         match frame.msgid {
-            MSG_BATTERY_STATUS if frame.payload.len() >= 18 => {
-                Some(Self::Battery(BatteryStatus {
-                    percent: frame.payload[16],
-                    charge: frame.payload[17],
-                }))
-            }
+            MSG_BATTERY_STATUS if frame.payload.len() >= 18 => Some(Self::Battery(BatteryStatus {
+                percent: frame.payload[16],
+                charge: frame.payload[17],
+                volts: read_f32(frame.payload, 0),
+            })),
+            // [0..4] value, [4..8] count/index, [8..40] id, [40] type.
+            MSG_PARAM_VALUE if frame.payload.len() >= 41 => Some(Self::Param {
+                id: c_string(&frame.payload[8..40]),
+                value: read_f32(frame.payload, 0),
+            }),
             _ => None,
         }
     }
+}
+
+fn read_f32(payload: &[u8], at: usize) -> f32 {
+    let bytes: [u8; 4] = payload[at..at + 4].try_into().unwrap_or([0; 4]);
+    f32::from_le_bytes(bytes)
 }
 
 /// The robot's locally reported TUTK credentials (`UID_REPORT`, message 17).
@@ -249,6 +268,26 @@ fn c_string(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Captured from the robot after `ebo action eyes-off`.
+    #[test]
+    fn param_value_reply_is_decoded() {
+        let payload = hex::decode(
+            "0000000000000000646973706c61792d656e61626c650000000000000000000000000000000000000b",
+        )
+        .expect("payload");
+        let frame = Frame {
+            msgid: MSG_PARAM_VALUE,
+            payload: &payload,
+        };
+        assert_eq!(
+            Status::decode(&frame),
+            Some(Status::Param {
+                id: "display-enable".to_string(),
+                value: 0.0
+            })
+        );
+    }
 
     #[test]
     fn known_vectors_from_python_reference() {
@@ -307,19 +346,22 @@ mod tests {
         assert_eq!(frames(&[0xfd, 0x00]).count(), 0);
     }
 
+    /// Payload captured from the robot, preceded by a byte of junk so the
+    /// scanner has to resynchronize.
     #[test]
     fn battery_status_decodes_from_a_stream() {
+        let payload = hex::decode("c74b8340022b073e0000e744008095435a01").expect("payload");
         let mut stream = vec![0x00, V1_MAGIC];
         stream.extend_from_slice(&[18, 0, 0, 0, 207]); // payload len, seq, sys, comp, id
-        stream.extend_from_slice(&[0u8; 16]);
-        stream.extend_from_slice(&[77, 1]); // percent, charge
+        stream.extend_from_slice(&payload);
         stream.extend_from_slice(&[0, 0]); // crc
         let found: Vec<_> = frames(&stream).filter_map(|f| Status::decode(&f)).collect();
         assert_eq!(
             found,
             vec![Status::Battery(BatteryStatus {
-                percent: 77,
-                charge: 1
+                percent: 90,
+                charge: 1,
+                volts: 4.103,
             })]
         );
     }

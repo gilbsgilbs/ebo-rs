@@ -12,8 +12,8 @@ use tokio::sync::mpsc;
 
 use ebo_rs::config::Config;
 use ebo_rs::ebo::discover;
-use ebo_rs::robot::{Action, Command, Event, Robot};
 use ebo_rs::ebo::mavlink::Status;
+use ebo_rs::robot::{Action, Command, Event, Robot};
 use ebo_rs::tutk::av::Media;
 
 #[derive(Debug, Parser)]
@@ -90,12 +90,10 @@ enum Cmd {
 
 /// Accept only the actions that exist, and list them in `--help`.
 fn action_parser() -> impl TypedValueParser<Value = Action> {
-    clap::builder::PossibleValuesParser::new(Action::names())
-        .try_map(|name| name.parse::<Action>())
+    clap::builder::PossibleValuesParser::new(Action::names()).try_map(|name| name.parse::<Action>())
 }
 
-/// Parse a speed in `0.0..=1.0`. Out-of-range values are rejected rather than
-/// silently clamped, so `--speed 5` says so instead of meaning `1`.
+/// Parse a speed in `0.0..=1.0`.
 fn speed_parser(value: &str) -> std::result::Result<f32, String> {
     parse_in_range(value, 0.0, 1.0)
 }
@@ -157,8 +155,7 @@ enum Task {
 enum StreamCmd {
     /// Drive with a forward/turn pair for a short pulse.
     ///
-    /// `allow_negative_numbers` is required or clap reads `-0.5` as a flag,
-    /// which made reversing and turning left impossible here.
+    /// Without `allow_negative_numbers`, clap reads `-0.5` as a flag.
     #[command(allow_negative_numbers = true)]
     Move {
         #[arg(value_parser = axis_parser)]
@@ -175,6 +172,8 @@ enum StreamCmd {
     },
     /// Stop immediately.
     Stop,
+    /// Send a raw `MAVLink` frame (hex) over the control channel.
+    Raw { hex: String },
     /// End the stream.
     Quit,
 }
@@ -221,11 +220,9 @@ async fn main() -> Result<()> {
         } => Task::Run(direction.command(speed, duration_ms)),
         Cmd::Action { action } => Task::Run(Command::Action(action)),
         Cmd::Stream { audio_out, quiet } => Task::Stream { audio_out, quiet },
-        Cmd::RawMavlink { hex } => {
-            Task::Run(Command::RawMavlink(
-                hex::decode(hex.trim()).context("hex decode")?,
-            ))
-        }
+        Cmd::RawMavlink { hex } => Task::Run(Command::RawMavlink(
+            hex::decode(hex.trim()).context("hex decode")?,
+        )),
     };
 
     let cfg = Config::load(config_path)?;
@@ -332,7 +329,10 @@ async fn status_cmd(robot: &mut Robot) -> Result<()> {
     })
     .await
     .context("connected, but the robot sent no battery report")?;
-    println!("battery: {}% charge={}", battery.percent, battery.charge);
+    println!(
+        "battery: {}% charge={} {:.2}V",
+        battery.percent, battery.charge, battery.volts
+    );
     Ok(())
 }
 
@@ -342,11 +342,18 @@ async fn run_one_command(
     cmd: Command,
 ) -> Result<()> {
     commands.send(cmd).await.context("send command")?;
-    wait_for(robot, REPLY_TIMEOUT, |event| {
-        matches!(event, Event::CommandDone | Event::Quit).then_some(())
+    let acknowledged = wait_for(robot, REPLY_TIMEOUT, |event| match event {
+        Event::CommandDone { acknowledged } => Some(*acknowledged),
+        Event::Quit => Some(false),
+        _ => None,
     })
     .await
-    .context("command was not acknowledged")
+    .context("no reply to the command")?;
+    anyhow::ensure!(
+        acknowledged,
+        "the robot did not acknowledge the command, so it had no effect"
+    );
+    Ok(())
 }
 
 async fn stream_cmd(
@@ -417,9 +424,14 @@ async fn stream_cmd(
                         f.write_all(&data).await?;
                     }
                 }
-                Event::Status(Status::Battery(b)) => tracing::info!("battery {}% charge={}", b.percent, b.charge),
+                Event::Status(Status::Battery(b)) => tracing::info!("battery {}% charge={} {:.2}V", b.percent, b.charge, b.volts),
+                Event::Status(Status::Param { id, value }) => tracing::info!("{id} = {value}"),
                 Event::Quit => break,
-                Event::CommandDone => {}
+                Event::CommandDone { acknowledged } => {
+                    if !acknowledged {
+                        tracing::warn!("the robot did not acknowledge the command");
+                    }
+                }
             }
         }
         if !quiet && last_stats.elapsed() >= Duration::from_secs(5) {
@@ -446,6 +458,9 @@ fn parse_control_line(line: &str) -> std::result::Result<Command, clap::Error> {
             duration_ms,
         },
         StreamCmd::Action { action } => Command::Action(action),
+        StreamCmd::Raw { hex } => Command::RawMavlink(hex::decode(hex.trim()).map_err(|e| {
+            clap::Error::raw(clap::error::ErrorKind::InvalidValue, format!("{e}\n"))
+        })?),
     })
 }
 
