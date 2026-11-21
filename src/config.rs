@@ -44,6 +44,14 @@ pub struct Config {
     /// A malformed or expired token is a startup error.
     #[serde(default)]
     pub start_token: Option<String>,
+    /// Joystick amplitude used by `ebo move` when `--speed` is omitted, in
+    /// `0..=1`. Unrelated to the robot's stored `control-speed` level.
+    #[serde(default = "default_speed")]
+    pub speed: f32,
+}
+
+fn default_speed() -> f32 {
+    1.0
 }
 
 fn default_auth_key() -> String {
@@ -61,6 +69,7 @@ impl Default for Config {
             robot_port: None,
             user_id: None,
             start_token: None,
+            speed: default_speed(),
         }
     }
 }
@@ -136,6 +145,9 @@ impl Config {
                 "auth key must be exactly 8 characters (got {})",
                 self.auth_key.chars().count()
             );
+        }
+        if !(0.0..=1.0).contains(&self.speed) {
+            bail!("speed must be in 0..=1 (got {})", self.speed);
         }
         Ok(())
     }
@@ -221,6 +233,24 @@ fn mask(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// `speed` is the amplitude `ebo move` uses when `--speed` is omitted.
+    #[test]
+    fn speed_defaults_to_full_and_must_be_a_fraction() {
+        assert!((Config::default().speed - 1.0).abs() < f32::EPSILON);
+        let parsed: Config = toml::from_str(
+            "uid = \"01234567890123456789\"\ntoken = \"t\"\nidentity = \"i\"\nspeed = 0.6\n",
+        )
+        .expect("parse");
+        assert!((parsed.speed - 0.6).abs() < f32::EPSILON);
+        assert!(parsed.validate().is_ok());
+
+        let out_of_range = Config {
+            speed: 1.5,
+            ..parsed
+        };
+        assert!(out_of_range.validate().is_err());
+    }
+
     use super::*;
 
     fn valid() -> Config {

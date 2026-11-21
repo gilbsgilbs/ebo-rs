@@ -40,3 +40,6 @@ auth_key = "3C7VTIGz"
 # offline indefinitely; the firmware validated for this project streams with or
 # without it. A malformed or expired token is a startup error.
 # start_token = "eyJhbGciOiJIUzI1NiIs..."
+
+# Joystick amplitude for `ebo move` when --speed is omitted, 0 to 1.
+# speed = 1.0

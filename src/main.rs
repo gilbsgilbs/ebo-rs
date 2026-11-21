@@ -63,11 +63,17 @@ enum Cmd {
     /// Drive the robot for a short pulse.
     Move {
         direction: Direction,
-        /// Speed, from 0 to 1.
-        #[arg(long, default_value_t = 1.0, value_parser = speed_parser)]
-        speed: f32,
+        /// Speed, from 0 to 1. Defaults to `speed` in the configuration file.
+        #[arg(long, value_parser = speed_parser)]
+        speed: Option<f32>,
         #[arg(long, default_value_t = 400)]
         duration_ms: u64,
+    },
+
+    /// Write the robot's stored speed level.
+    Speed {
+        #[command(subcommand)]
+        command: SpeedCmd,
     },
 
     /// Execute a named action.
@@ -135,6 +141,20 @@ enum Cmd {
         #[arg(long, default_value_t = 5)]
         timeout: u64,
     },
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum SpeedCmd {
+    /// Set the level the robot stores, 0 to 100.
+    Set {
+        #[arg(value_parser = level_parser)]
+        level: f32,
+    },
+}
+
+/// Parse a stored speed level in `0..=100`.
+fn level_parser(value: &str) -> std::result::Result<f32, String> {
+    parse_in_range(value, 0.0, 100.0)
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -241,6 +261,13 @@ impl Direction {
 enum Task {
     Status,
     Run(Command),
+    /// Drive, with the speed resolved against the configuration file.
+    Move {
+        direction: Direction,
+        speed: Option<f32>,
+        duration_ms: u64,
+    },
+    Speed(f32),
     Stream {
         audio_out: Option<PathBuf>,
         quiet: bool,
@@ -306,39 +333,23 @@ struct StreamCommandLine {
     command: StreamCmd,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
-
-    let cli = Cli::parse();
-    let config_path = cli.config.clone();
-    let config_path = config_path.as_deref();
-
-    // `discover` is the one command that runs without credentials, since it is
-    // how credentials are obtained.
-    let task = match cli.command {
-        Cmd::Discover {
-            ip,
-            user_id,
-            save,
-            force,
-            wait,
-        } => {
-            let cfg = Config::load_partial(config_path)?;
-            return discover_cmd(cfg, ip, user_id, save, force, wait).await;
-        }
+/// Turn a parsed command into the task to run once connected.
+fn task_from(command: Cmd) -> Result<Task> {
+    Ok(match command {
+        Cmd::Discover { .. } => unreachable!("handled before the connection"),
         Cmd::Status => Task::Status,
         Cmd::Move {
             direction,
             speed,
             duration_ms,
-        } => Task::Run(direction.command(speed, duration_ms)),
+        } => Task::Move {
+            direction,
+            speed,
+            duration_ms,
+        },
+        Cmd::Speed {
+            command: SpeedCmd::Set { level },
+        } => Task::Speed(level),
         Cmd::Action { action } => Task::Run(Command::Action(action)),
         Cmd::Stream {
             audio_out,
@@ -371,6 +382,37 @@ async fn main() -> Result<()> {
             wait: wait.as_deref().map(parse_io_type).transpose()?,
             timeout,
         },
+    })
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    let cli = Cli::parse();
+    let config_path = cli.config.clone();
+    let config_path = config_path.as_deref();
+
+    // `discover` is the one command that runs without credentials, since it is
+    // how credentials are obtained.
+    let task = match cli.command {
+        Cmd::Discover {
+            ip,
+            user_id,
+            save,
+            force,
+            wait,
+        } => {
+            let cfg = Config::load_partial(config_path)?;
+            return discover_cmd(cfg, ip, user_id, save, force, wait).await;
+        }
+        command => task_from(command)?,
     };
 
     let cfg = Config::load(config_path)?;
@@ -380,6 +422,15 @@ async fn main() -> Result<()> {
     let result = match task {
         Task::Status => status_cmd(&mut robot).await,
         Task::Run(cmd) => run_one_command(&mut robot, &commands, cmd).await,
+        Task::Move {
+            direction,
+            speed,
+            duration_ms,
+        } => {
+            let command = direction.command(speed.unwrap_or(cfg.speed), duration_ms);
+            run_one_command(&mut robot, &commands, command).await
+        }
+        Task::Speed(level) => speed_cmd(&mut robot, &commands, level).await,
         Task::Stream {
             audio_out,
             quiet,
@@ -522,6 +573,23 @@ async fn run_one_command(
         acknowledged,
         "the robot did not acknowledge the command, so it had no effect"
     );
+    Ok(())
+}
+
+/// Write the stored speed level and print the value the robot echoes back.
+async fn speed_cmd(robot: &mut Robot, commands: &mpsc::Sender<Command>, level: f32) -> Result<()> {
+    run_one_command(robot, commands, Command::SetSpeed(level)).await?;
+    let echoed = wait_for(robot, REPLY_TIMEOUT, |event| match event {
+        Event::Status(Status::Param { id, value }) if id.starts_with("control-speed") => {
+            Some(*value)
+        }
+        _ => None,
+    })
+    .await;
+    match echoed {
+        Ok(value) => println!("control-speed = {value}"),
+        Err(_) => println!("written, but the robot echoed no value back"),
+    }
     Ok(())
 }
 

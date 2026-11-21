@@ -50,6 +50,8 @@ pub enum Command {
     Action(Action),
     /// Send raw `MAVLink` bytes over `RDT`.
     RawMavlink(Vec<u8>),
+    /// Write the robot's stored speed level, `0..=100`.
+    SetSpeed(f32),
     /// Start or stop the robot's audio feed. Reports no `CommandDone`: an AV
     /// `IOCtrl` is not acknowledged.
     Audio(bool),
@@ -465,6 +467,11 @@ impl Robot {
             Command::Audio(on) => {
                 self.av.audio(on).await?;
                 return Ok(None);
+            }
+            Command::SetSpeed(level) => {
+                self.rdt
+                    .send(&mavlink::param_set_frame("control", "speed", level))
+                    .await?;
             }
             Command::Move {
                 forward,

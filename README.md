@@ -16,6 +16,7 @@ external SDK is required at runtime.
 | Stream quality | `ebo quality get` / `ebo quality set auto\|high\|medium\|low` |
 | Throughput and loss | `ebo stats`, and a summary at the end of `ebo stream` |
 | Drive | Forward/back and turn, as timed pulses; the robot confirms every frame |
+| Speed | `--speed` per command, or `speed` in the configuration file. `ebo speed set 0..100` writes the robot's stored level, which it echoes back; no effect on travel was measurable |
 | Dock | `action dock`; the robot searches for the station and parks itself, about 15 s |
 | Undock | A short forward pulse, not a firmware command |
 | Night vision / IR | `action night-on` (night) / `action night-off` (day); accepted by the robot |
@@ -107,6 +108,7 @@ template; every setting and what its absence costs:
 | `robot_port` | The port is found by scanning. Pinning it is discouraged: the EBO picks a new port on every boot, so the value goes stale and the client then reports it rather than searching. |
 | `start_token` | The `0x9930` message is skipped. Recommended; on firmware requiring that message, video/audio may not start while status and control work. |
 | `user_id` | `ebo discover` requires it, via this setting or `--user-id`. |
+| `speed` | `ebo move` drives at full amplitude unless `--speed` is given. |
 
 ### Option B: local credential discovery
 
@@ -131,6 +133,7 @@ ebo status
 
 # Drive
 ebo move forward --speed 0.5 --duration-ms 600
+ebo speed set 60                     # the robot's stored level, 0 to 100
 ebo move left
 ebo move stop
 
@@ -355,7 +358,12 @@ Not verified:
   mode. It fails fast and says so;
 * the physical effect of `night-on`/`night-off` (accepted and echoed by the
   robot, but no visible change in a lit room) and of the avoidance, fall-arrest,
-  patrol and sleep parameters.
+  patrol and sleep parameters;
+* the effect of `ebo speed set`. The robot echoes `control-speed` back, but two
+  identical turns at level 10 and level 100 rotated the camera by the same
+  amount (26.4 dB against 26.1 dB), and a turn long enough to measure is long
+  enough to saturate that measure. Reading the level back needs `MAVLink`
+  message 226, which this client does not build.
 
 Run with `RUST_LOG=debug` for the messages this client does not decode, which
 are logged with their payload, or `RUST_LOG=trace` for packet-level logs.
