@@ -80,6 +80,8 @@ pub fn audio_codec_name(codec: u8) -> &'static str {
 /// There is deliberately no DTLS record header around it: this is the message
 /// exactly as the client has always put it on the wire, and what the firmware
 /// reacts to.
+// The byte table is laid out one wire field per line.
+#[rustfmt::skip]
 const CLIENT_HELLO_PROBE: [u8; 75] = [
     0x01, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3f, // handshake header
     0xfe, 0xfd, // DTLS 1.2
@@ -681,14 +683,17 @@ fn valid_frame_info(fi: &[u8]) -> bool {
     //   50 00 00 00 02 00 01 00 ...   P-frame
     // Byte 4 is the frame type (it is not always 1), so only the stable
     // structural fields are checked.
-    fi.len() >= FRAME_INFO_LEN && is_video_codec(fi[0]) && fi[1] == 0 && fi[3] == 0 && fi[4] <= 2 && fi[6] == 1
+    fi.len() >= FRAME_INFO_LEN
+        && is_video_codec(fi[0])
+        && fi[1] == 0
+        && fi[3] == 0
+        && fi[4] <= 2
+        && fi[6] == 1
 }
 
 fn strip_frame_info(mut data: Vec<u8>) -> Vec<u8> {
     // The EBO appends a 16-byte frame-info trailer (codec at offset 0).
-    if data.len() > FRAME_INFO_LEN
-        && valid_frame_info(&data[data.len() - FRAME_INFO_LEN..])
-    {
+    if data.len() > FRAME_INFO_LEN && valid_frame_info(&data[data.len() - FRAME_INFO_LEN..]) {
         data.truncate(data.len() - FRAME_INFO_LEN);
     }
     data
@@ -717,9 +722,12 @@ mod tests {
         // random: handshake header, DTLS 1.2, cipher 0xccac, 19 bytes of
         // extensions, and no record header (byte 0 is ClientHello, not 0x16).
         assert_eq!(a.len(), 75);
-        assert_eq!(&a[..14], &[
-            0x01, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3f, 0xfe, 0xfd,
-        ]);
+        assert_eq!(
+            &a[..14],
+            &[
+                0x01, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3f, 0xfe, 0xfd,
+            ]
+        );
         assert_eq!(
             hex::encode(&a[46..]),
             "00000002ccac01000013000a00040002001d000b00020100ff01000100"
@@ -864,7 +872,13 @@ mod tests {
         );
 
         let keyframe = video_body(b"key", true);
-        assert!(push(&mut v, &media_payload(CHANNEL_VIDEO, 0x01, 2, 1, 0, &keyframe)).is_some());
+        assert!(
+            push(
+                &mut v,
+                &media_payload(CHANNEL_VIDEO, 0x01, 2, 1, 0, &keyframe)
+            )
+            .is_some()
+        );
         assert!(
             push(&mut v, &media_payload(0x07, 0x01, 3, 1, 0, &pframe)).is_some(),
             "a P-frame after a keyframe is emitted"
@@ -880,7 +894,13 @@ mod tests {
             push(&mut v, &media_payload(0x07, 0x01, 100, 1, 0, &pframe)).is_none(),
             "and keep dropping P-frames until the next keyframe"
         );
-        assert!(push(&mut v, &media_payload(CHANNEL_VIDEO, 0x01, 101, 1, 0, &keyframe)).is_some());
+        assert!(
+            push(
+                &mut v,
+                &media_payload(CHANNEL_VIDEO, 0x01, 101, 1, 0, &keyframe)
+            )
+            .is_some()
+        );
     }
 
     #[test]

@@ -56,7 +56,9 @@ async fn discovery_session_and_data_roundtrip() {
     // An ephemeral port, passed to the client as `robot_port`: binding the
     // protocol's fixed port would make this test skip itself whenever anything
     // else holds it, including the sibling mock test running in parallel.
-    let server = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind mock robot");
+    let server = UdpSocket::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind mock robot");
     let port = server.local_addr().expect("mock robot address").port();
 
     let server_task = tokio::spawn(async move {
