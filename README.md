@@ -13,7 +13,7 @@ external SDK is required at runtime.
 | Audio out (speaker) | Not implemented |
 | Volume control | Not implemented; no parameter name is known |
 | Drive | Forward/back and turn, as timed pulses; the robot confirms every frame |
-| Dock | `action dock`; the robot drives back and docks itself |
+| Dock | `action dock`; the robot drives back and docks itself, but not from every position |
 | Undock | A short forward pulse, not a firmware command |
 | Night vision / IR | `action night-on`/`night-off`; accepted by the robot |
 | Eyes, obstacle avoidance, fall arrest, patrol, sleep | Parameter writes, accepted by the robot |
@@ -296,7 +296,10 @@ Verified on hardware:
   back every parameter write;
 * motion: a 900 ms turn in place changes the camera view (11-20 dB PSNR
   between frames, against 36 dB while stationary);
-* `action dock`: the robot drove back to its dock unaided and charging resumed;
+* `action dock`: the robot drove back to its dock unaided and charging resumed.
+  From a later position it did not, twice, with three minutes undisturbed each
+  time -- the command is acknowledged immediately and the robot then docks on
+  its own, or does not;
 * battery percent, charging flag and pack voltage (4.10 V at 90%);
 * session release, and discovery under repetition: six consecutive runs 15 s
   apart all found the robot, in 3-11 s.
