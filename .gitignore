@@ -1,11 +1,7 @@
 /target
 /ebo.toml
 
-# Hardware bench: scripts and artifacts, local to this machine.
 /.bench/
 *.h265
 *.h264
 *.g711
-
-# Never commit a credential file, even though the client no longer reads one.
-.env
