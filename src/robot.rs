@@ -207,6 +207,13 @@ enum Pending {
     },
 }
 
+/// Whether this client is driving the motors. A motor frame cancels whatever
+/// the robot is doing on its own, docking included, so shutdown sends a stop
+/// frame only in this case; the robot halts anyway once frames stop arriving.
+fn driving(pending: Option<&Pending>) -> bool {
+    matches!(pending, Some(Pending::Motion { .. }))
+}
+
 /// A connected robot.
 pub struct Robot {
     av: AvSession,
@@ -308,7 +315,8 @@ impl Robot {
         }
     }
 
-    /// Stop the streams, zero the motors and release the robot's session.
+    /// Stop the streams and release the robot's session, stopping the motors
+    /// only if this client was driving.
     ///
     /// Call this before dropping the robot: it serves one session at a time and
     /// does not notice a client that just stops talking, so stale sessions cost
@@ -317,8 +325,10 @@ impl Robot {
     /// # Errors
     /// Returns an error if the shutdown packets cannot be sent.
     pub async fn shutdown(&mut self) -> Result<()> {
+        if driving(self.pending.as_ref()) {
+            self.rdt.send(&mavlink::motor_frame(0.0, 0.0)).await?;
+        }
         self.pending = None;
-        self.rdt.send(&mavlink::motor_frame(0.0, 0.0)).await?;
         self.av.stop().await
     }
 
@@ -522,5 +532,27 @@ mod tests {
             let expected = matches!(action, Action::Dock | Action::Undock);
             assert_eq!(action.param().is_none(), expected, "{action}");
         }
+    }
+
+    /// A dock sequence must not count as driving, or shutdown cancels it.
+    #[test]
+    fn only_client_motion_counts_as_driving() {
+        let now = Instant::now();
+        assert!(!driving(None));
+        assert!(!driving(Some(&Pending::Repeat {
+            frame: mavlink::command_frame(mavlink::CMD_DOCK),
+            left: 1,
+            every: DOCK_EVERY,
+            next: now,
+        })));
+        assert!(!driving(Some(&Pending::Confirm {
+            deadline: now,
+            acked_before: 0,
+        })));
+        assert!(driving(Some(&Pending::Motion {
+            forward: 0.5,
+            turn: 0.0,
+            until: now,
+        })));
     }
 }

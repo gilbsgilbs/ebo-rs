@@ -13,7 +13,7 @@ external SDK is required at runtime.
 | Audio out (speaker) | Not implemented |
 | Volume control | Not implemented; no parameter name is known |
 | Drive | Forward/back and turn, as timed pulses; the robot confirms every frame |
-| Dock | `action dock`; the robot drives back and docks itself, but not from every position |
+| Dock | `action dock`; the robot searches for the station and parks itself, about 15 s |
 | Undock | A short forward pulse, not a firmware command |
 | Night vision / IR | `action night-on`/`night-off`; accepted by the robot |
 | Eyes, obstacle avoidance, fall arrest, patrol, sleep | Parameter writes, accepted by the robot |
@@ -221,8 +221,13 @@ frames, which is the only way to tell a delivered command from a lost one.
 strings.
 
 Hold one `Robot` for the lifetime of the integration rather than connecting per
-command, and call `shutdown` before dropping it: it stops the streams, zeroes
-the motors and releases the robot's session.
+command, and call `shutdown` before dropping it: it stops the streams, releases
+the robot's session, and zeroes the motors only if the client was driving -- a
+motor frame cancels whatever the robot is doing on its own, docking included.
+
+An acknowledgement means the robot accepted the command, not that it finished
+it: `dock` is acknowledged in milliseconds and takes about 15 s, so watch the
+charging flag in `Status::Battery` for the outcome.
 
 ## Implementation choices
 
@@ -296,10 +301,10 @@ Verified on hardware:
   back every parameter write;
 * motion: a 900 ms turn in place changes the camera view (11-20 dB PSNR
   between frames, against 36 dB while stationary);
-* `action dock`: the robot drove back to its dock unaided and charging resumed.
-  From a later position it did not, twice, with three minutes undisturbed each
-  time -- the command is acknowledged immediately and the robot then docks on
-  its own, or does not;
+* `action dock` from a position across the room: the robot searched for the
+  station, approached it and parked in reverse. The charging flag turned on 15 s
+  after the command, and the routine also completes once the client has
+  disconnected;
 * battery percent, charging flag and pack voltage (4.10 V at 90%);
 * session release, and discovery under repetition: six consecutive runs 15 s
   apart all found the robot, in 3-11 s.
