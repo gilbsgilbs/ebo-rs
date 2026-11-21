@@ -76,6 +76,12 @@ enum Cmd {
         command: SpeedCmd,
     },
 
+    /// Write the robot's speaker volume.
+    Volume {
+        #[command(subcommand)]
+        command: VolumeCmd,
+    },
+
     /// Execute a named action.
     Action {
         #[arg(value_parser = action_parser())]
@@ -146,6 +152,15 @@ enum Cmd {
 #[derive(Debug, clap::Subcommand)]
 enum SpeedCmd {
     /// Set the level the robot stores, 0 to 100.
+    Set {
+        #[arg(value_parser = level_parser)]
+        level: f32,
+    },
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum VolumeCmd {
+    /// Set the speaker volume, 0 to 100.
     Set {
         #[arg(value_parser = level_parser)]
         level: f32,
@@ -267,7 +282,12 @@ enum Task {
         speed: Option<f32>,
         duration_ms: u64,
     },
-    Speed(f32),
+    /// Write one of the named parameters the CLI exposes.
+    Param {
+        group: &'static str,
+        key: &'static str,
+        value: f32,
+    },
     Stream {
         audio_out: Option<PathBuf>,
         quiet: bool,
@@ -349,7 +369,18 @@ fn task_from(command: Cmd) -> Result<Task> {
         },
         Cmd::Speed {
             command: SpeedCmd::Set { level },
-        } => Task::Speed(level),
+        } => Task::Param {
+            group: "control",
+            key: "speed",
+            value: level,
+        },
+        Cmd::Volume {
+            command: VolumeCmd::Set { level },
+        } => Task::Param {
+            group: "audio",
+            key: "call_volume",
+            value: level,
+        },
         Cmd::Action { action } => Task::Run(Command::Action(action)),
         Cmd::Stream {
             audio_out,
@@ -430,7 +461,9 @@ async fn main() -> Result<()> {
             let command = direction.command(speed.unwrap_or(cfg.speed), duration_ms);
             run_one_command(&mut robot, &commands, command).await
         }
-        Task::Speed(level) => speed_cmd(&mut robot, &commands, level).await,
+        Task::Param { group, key, value } => {
+            param_cmd(&mut robot, &commands, group, key, value).await
+        }
         Task::Stream {
             audio_out,
             quiet,
@@ -521,6 +554,8 @@ async fn discover_cmd(
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often `ebo stream` reports throughput.
 const STATS_EVERY: Duration = Duration::from_secs(5);
+/// How long a parameter write waits for the acknowledgement and the echo.
+const PARAM_ECHO_WINDOW: Duration = Duration::from_secs(3);
 
 /// Pump the event loop until `want` accepts an event, or the timeout expires.
 async fn wait_for<T>(
@@ -576,19 +611,41 @@ async fn run_one_command(
     Ok(())
 }
 
-/// Write the stored speed level and print the value the robot echoes back.
-async fn speed_cmd(robot: &mut Robot, commands: &mpsc::Sender<Command>, level: f32) -> Result<()> {
-    run_one_command(robot, commands, Command::SetSpeed(level)).await?;
-    let echoed = wait_for(robot, REPLY_TIMEOUT, |event| match event {
-        Event::Status(Status::Param { id, value }) if id.starts_with("control-speed") => {
-            Some(*value)
-        }
-        _ => None,
+/// Write a parameter and print the value the robot echoes back.
+async fn param_cmd(
+    robot: &mut Robot,
+    commands: &mpsc::Sender<Command>,
+    group: &str,
+    key: &str,
+    value: f32,
+) -> Result<()> {
+    let name = format!("{group}-{key}");
+    commands
+        .send(Command::SetParam {
+            group: group.to_string(),
+            key: key.to_string(),
+            value,
+        })
+        .await
+        .context("send command")?;
+
+    // The echo arrives in the same burst as the acknowledgement, so both are
+    // collected in one pass rather than waited for in turn.
+    let (mut acknowledged, mut echoed) = (false, None);
+    pump(robot, PARAM_ECHO_WINDOW, |event| match event {
+        Event::CommandDone { acknowledged: ack } => acknowledged = ack,
+        Event::Status(Status::Param { id, value }) if id.starts_with(&name) => echoed = Some(value),
+        _ => {}
     })
-    .await;
+    .await?;
+
+    anyhow::ensure!(
+        acknowledged,
+        "the robot did not acknowledge the write, so it had no effect"
+    );
     match echoed {
-        Ok(value) => println!("control-speed = {value}"),
-        Err(_) => println!("written, but the robot echoed no value back"),
+        Some(value) => println!("{name} = {value}"),
+        None => println!("{name} written, but the robot echoed no value back"),
     }
     Ok(())
 }

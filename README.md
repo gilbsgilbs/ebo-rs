@@ -11,7 +11,7 @@ external SDK is required at runtime.
 | Video | H.265 848x480, Annex-B on stdout |
 | Audio in (microphone) | G.711 A-law, listen-only; `audio off`/`audio on` stop and restart the feed |
 | Audio out (speaker) | Not implemented |
-| Volume control | Not implemented |
+| Speaker volume | `ebo volume set 0..100` writes `audio-call_volume` and the robot echoes it back; with no speaker output there is nothing to hear it on |
 | Still image | `ebo snapshot`, the first keyframe, with an optional JPEG through `ffmpeg` |
 | Stream quality | `ebo quality get` / `ebo quality set auto\|high\|medium\|low`; `high` is accepted but delivered no video here |
 | Throughput and loss | `ebo stats`, and a summary at the end of `ebo stream` |
@@ -134,6 +134,7 @@ ebo status
 # Drive
 ebo move forward --speed 0.5 --duration-ms 600
 ebo speed set 60                     # the robot's stored level, 0 to 100
+ebo volume set 40                    # speaker volume, 0 to 100
 ebo move left
 ebo move stop
 
@@ -381,12 +382,12 @@ are logged with their payload, or `RUST_LOG=trace` for packet-level logs.
 * One session at a time. Repeated quick reconnections cost video: the session
   logs in and carries audio and status, but no video until the robot frees its
   encoder (~45 s).
-* Audio is listen-only; there is no speaker output and no volume control. The
-  robot echoes any parameter name back, including ones it does not have, so
-  guessing a volume parameter cannot be validated. Probing with `raw` is not
-  free either: after a batch of writes with invented names and values, the
-  robot stopped answering discovery on every UDP port while still replying to
-  ping, and needed a power cycle.
+* Audio is listen-only: there is no speaker output, so `ebo volume set` writes
+  a volume nothing can be heard at. The robot echoes any parameter name back,
+  including ones it does not have, so an echo is delivery and not proof.
+  Probing names is not free either: after a batch of writes with invented names
+  and values, the robot stopped answering discovery on every UDP port while
+  still replying to ping, and needed a power cycle.
 * No Wi-Fi signal or other link status. The control channel carries only the
   battery message, a 2-byte heartbeat that tracks the dock, and a 20-byte
   message whose known bits are charge-task and battery-empty flags. The TUTK
