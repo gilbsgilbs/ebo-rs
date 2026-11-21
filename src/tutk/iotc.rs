@@ -450,10 +450,11 @@ fn parse_disco(data: &[u8], uid: &str, probe: [u8; 8]) -> Option<[u8; 8]> {
     Some(sid)
 }
 
-/// Scan the high UDP ports of every host in `hosts` for the robot's IOTC
-/// endpoint. All hosts are probed together, batch by batch; the read after
-/// each batch ends the scan early and keeps the receive buffer from
-/// overflowing.
+/// Scan the UDP ports of every host in `hosts` for the robot's IOTC endpoint.
+///
+/// The robot drops probes when they arrive faster than it can read them, so
+/// the scan is paced in small batches and the whole range is tried twice
+/// before giving up.
 async fn scan_high_ports(
     socket: &UdpSocket,
     packet: &[u8],
@@ -461,40 +462,48 @@ async fn scan_high_ports(
     uid: &str,
     probe: [u8; 8],
 ) -> Result<Option<(SocketAddr, [u8; 8])>> {
-    const BATCH: u16 = 2000;
+    /// Small enough that the robot keeps up. Measured: bursts of 2000 lost
+    /// the reply often enough for roughly a third of scans to find nothing.
+    const BATCH: u16 = 256;
+    const PASSES: u32 = 2;
     /// The whole dynamic range, likeliest part first: every port the EBO has
     /// been observed to pick was in 30000..=50000.
     const RANGES: [(u16, u16); 3] = [(30000, 60999), (1024, 29999), (61000, 65535)];
 
-    for (start, end) in RANGES {
-        tracing::debug!(
-            hosts = hosts.len(),
-            start,
-            end,
-            "scanning high UDP ports for the robot's IOTC endpoint"
-        );
-        let mut port = start;
-        loop {
-            let batch_end = port.saturating_add(BATCH - 1).min(end);
-            for candidate in port..=batch_end {
-                for host in hosts {
-                    let _ = socket
-                        .send_to(packet, SocketAddr::new(IpAddr::V4(*host), candidate))
-                        .await;
+    for pass in 1..=PASSES {
+        for (start, end) in RANGES {
+            tracing::debug!(
+                pass,
+                hosts = hosts.len(),
+                start,
+                end,
+                "scanning UDP ports for the robot's IOTC endpoint"
+            );
+            let mut port = start;
+            loop {
+                let batch_end = port.saturating_add(BATCH - 1).min(end);
+                for candidate in port..=batch_end {
+                    for host in hosts {
+                        let _ = socket
+                            .send_to(packet, SocketAddr::new(IpAddr::V4(*host), candidate))
+                            .await;
+                    }
                 }
+                if let Some(found) =
+                    drain_disco_reply(socket, uid, probe, Duration::from_millis(5)).await?
+                {
+                    return Ok(Some(found));
+                }
+                if batch_end == end {
+                    break;
+                }
+                port = batch_end + 1;
             }
             if let Some(found) =
-                drain_disco_reply(socket, uid, probe, Duration::from_millis(20)).await?
+                drain_disco_reply(socket, uid, probe, Duration::from_secs(1)).await?
             {
                 return Ok(Some(found));
             }
-            if batch_end == end {
-                break;
-            }
-            port = batch_end + 1;
-        }
-        if let Some(found) = drain_disco_reply(socket, uid, probe, Duration::from_secs(2)).await? {
-            return Ok(Some(found));
         }
     }
     Ok(None)
