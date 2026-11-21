@@ -6,9 +6,30 @@ external SDK is required at runtime.
 
 ## What is implemented
 
+| Capability | State |
+|------------|-------|
+| Video | H.265 848x480, Annex-B on stdout |
+| Audio in (microphone) | G.711 A-law, listen-only |
+| Audio out (speaker) | Not implemented |
+| Volume control | Not implemented; no parameter name is known |
+| Drive | Forward/back and turn, as timed pulses; the robot confirms every frame |
+| Dock | `action dock`; the robot drives back and docks itself |
+| Undock | A short forward pulse, not a firmware command |
+| Night vision / IR | `action night-on`/`night-off`; accepted by the robot |
+| Eyes, obstacle avoidance, fall arrest, patrol, sleep | Parameter writes, accepted by the robot |
+| Scheduled patrols | Not implemented; only patrol on/off |
+| Status | Battery percent, charging flag, pack voltage |
+| Wi-Fi signal | Not available on the control channel |
+| Credential discovery | UDP 9989 + TCP 9990, untested (see *Validation status*) |
+
+"Accepted by the robot" means the write was delivered and echoed back; the
+robot echoes unknown parameter names too, so an echo is not proof that a
+setting exists. The effect of each one above was not observed directly, except
+where *Validation status* says so.
+
 | Layer | What it does |
 |-------|--------------|
-| `tutk::iotc` | LAN discovery (`0x0601`/`0x0401`), session setup, datagram transform, data/keepalive framing; broadcast, ARP, `/24` unicast sweep, and high-port scan |
+| `tutk::iotc` | LAN discovery (`0x0601`/`0x0401`), session setup, datagram transform, data/keepalive framing; broadcast plus a high-port scan of the configured address or of every LAN neighbour |
 | `tutk::av` | Plaintext AV login, `IOCtrl` commands, stream-start sequence, H.265 + G.711 frame reassembly, AV acknowledgements |
 | `tutk::rdt` | RDT packet layer used for `MAVLink` control/status |
 | `ebo::mavlink` | `MAVLink` v1/v2 frame scanning, plus the EBO's motor, parameter, dock, battery and credential messages |
@@ -17,23 +38,15 @@ external SDK is required at runtime.
 
 ## Credentials and static strings
 
-The client needs a 20-character TUTK **UID**, an AV **token**, and an AV
-**identity/account**. Supply them in `ebo.toml`. `ebo discover` reads all three
-from the robot over the LAN, so no cloud account is involved.
+The client needs a 20-character TUTK **UID**, an AV **token** and an AV
+**identity/account** in `ebo.toml`. `ebo discover` reads all three from the
+robot over the LAN, so no cloud account is involved.
 
-Some protocol values are static strings rather than per-device secrets:
-
-* **`auth_key`** is a static string from the ROLA app (`3C7VTIGz`). The built-in
-  default is used when the setting is omitted, so no feature is lost by leaving
-  it out. It is required for IOTC discovery and session setup; a wrong value
-  prevents connection.
-* **`0x9930` AES key** is a static string from the ROLA app. It is built into
-  the client and is only used to wrap a JWT supplied in `start_token`; it needs
-  no configuration.
-* **TUTK datagram transform key** is a static string from the TUTK protocol. It
-  is built in and always required for IOTC traffic.
-
-No license key is used.
+Three values are static strings shared by every install, not per-device
+secrets: `auth_key` (`3C7VTIGz`, from the ROLA app, required for discovery and
+session setup, built in as the default), the `0x9930` AES key (from the ROLA
+app, built in) and the TUTK datagram transform key (from the TUTK protocol,
+built in). No license key is used.
 
 ### Optional `0x9930` authorization
 
@@ -43,19 +56,15 @@ Some firmware requires a `0x9930` authorization message carrying a cloud JWT:
 start_token = "eyJhbGciOiJIUzI1NiIs..."
 ```
 
-The client wraps the token in the 1016-byte payload the robot expects and sends
-it to the robot only. A token that is malformed, missing its `u_id` claim,
-expired, or too long for the payload is a startup error, not a warning.
+The client wraps it in the 1016-byte payload the robot expects and sends it to
+the robot only. A token that is malformed, missing its `u_id` claim, expired or
+too long is a startup error.
 
-**This is a vendor credential and it expires.** It originates from the Enabot
-cloud via the ROLA app, and there is no local way to refresh it, so any setup
-that depends on it eventually stops working. Leaving `start_token` unset is the
-recommended configuration and the only one that keeps working offline
-indefinitely: the client logs `no start_token configured; connecting without
-0x9930` and skips the message. The firmware validated for this project streams
-video and audio either way. On firmware that enforces `0x9930`, **video and
-audio may fail to start** without it; discovery, battery/status, and control
-still work.
+**It is a vendor credential and it expires**, with no local way to refresh it.
+Leaving `start_token` unset is recommended and is the only configuration that
+keeps working offline indefinitely; the firmware validated here streams either
+way. On firmware that enforces `0x9930`, media may not start without it, while
+discovery, status and control still work.
 
 ## Build
 
@@ -90,8 +99,8 @@ template; every setting and what its absence costs:
 |---------|------------------------------|
 | `uid`, `token`, `identity` | Required. Missing values cause a startup error; nothing works. |
 | `auth_key` | Uses the built-in static string from the ROLA app; no feature is lost. A wrong override prevents discovery and session setup. |
-| `robot_ip` | Recommended. Falls back to broadcast, ARP and a subnet sweep, which only probe ports 32761 and 47340; the high-port scan needs this setting, so a robot that rebooted onto another high port will not be found. |
-| `robot_port` | The client scans the robot's high UDP ports. A wrong value prevents connection. |
+| `robot_ip` | Every LAN neighbour is scanned instead, which takes a few seconds longer. |
+| `robot_port` | The port is found by scanning. Pinning it is discouraged: the EBO picks a new port on every boot, so the value goes stale and the client then reports it rather than searching. |
 | `start_token` | The `0x9930` message is skipped. Recommended; on firmware requiring that message, video/audio may not start while status and control work. |
 | `user_id` | `ebo discover` requires it, via this setting or `--user-id`. |
 
@@ -141,17 +150,20 @@ ebo stream > /tmp/ebo.h265
 ```
 move <forward> <turn> [milliseconds]   # both axes in -1..=1, negatives allowed
 action <name>
+raw <hex>                              # a MAVLink frame, for probing
 stop
 quit
 ```
 
 Out-of-range speeds and unknown action names are rejected with the list of
-valid values rather than silently clamped or ignored. `ebo status` exits
-non-zero if the robot connects but reports no status.
+valid values rather than silently clamped. `ebo status` exits non-zero if the
+robot connects but reports no status, and a command the robot never
+acknowledges is an error rather than a silent no-op.
 
-Only one client can use the robot at a time, and the robot keeps a session for a
-while after a client disappears. Stop any other TUTK client before running
-`ebo`; otherwise the new login or stream hangs.
+Only one client can use the robot at a time. While it holds a session the robot
+stops answering discovery altogether, for over a minute after the client
+leaves, so back-to-back runs fail at discovery rather than at login. Stop any
+other TUTK client before running `ebo`.
 
 `ebo` releases its session on exit, but the robot still reserves its video
 encoder for a while afterwards. Measured on the validated unit: reconnecting
@@ -162,11 +174,12 @@ then says so explicitly rather than streaming silence. If you need continuous
 use, hold one session open with `ebo stream` and send commands on its stdin
 instead of reconnecting for each command.
 
-The EBO chooses a high IOTC UDP port at boot and does not reliably answer the
-classic port 32761. When `robot_ip` is set, `ebo` retries discovery and scans
-the high UDP range for the current responder, so no manual wake or external
-service is needed. That scan took 7 seconds on the validated unit; set
-`robot_port` to skip it, at the cost of a stale value after the robot reboots.
+The EBO chooses a high IOTC UDP port at boot and never answers the classic TUTK
+port 32761, so discovery is a port scan. With `robot_ip` set it scans that
+address (3 seconds on the validated unit); without it, it probes the local
+subnet to find the live hosts and scans those (7 seconds for 14 neighbours).
+Pinning `robot_port` skips the scan until the robot next reboots, after which
+it only produces a clear error.
 
 Pipe the raw stream to any HEVC-aware consumer:
 
@@ -194,7 +207,7 @@ loop {
         Event::Media(media) => { /* H.265 / G.711 frames */ }
         Event::Status(status) => { /* battery, and whatever is decoded next */ }
         Event::Quit => break,
-        Event::CommandDone => {}
+        Event::CommandDone { acknowledged } => { /* false means it had no effect */ }
     }
 }
 robot.shutdown().await?;
@@ -202,8 +215,11 @@ robot.shutdown().await?;
 
 `Robot::next_event` is the whole event loop: it yields media and decoded
 status while servicing keepalives, stepping timed commands and retrying the
-stream start, and it never blocks on a timed move. `Action::ALL` and
-`Action::name` enumerate the actions without hardcoding strings.
+stream start, and it never blocks on a timed move. A command reports
+`CommandDone { acknowledged: false }` when the robot never confirmed its
+frames, which is the only way to tell a delivered command from a lost one.
+`Action::ALL` and `Action::name` enumerate the actions without hardcoding
+strings.
 
 Hold one `Robot` for the lifetime of the integration rather than connecting per
 command, and call `shutdown` before dropping it: it stops the streams, zeroes
@@ -248,64 +264,82 @@ A few pieces are implemented here rather than pulled from a crate:
   16-byte per-frame trailer, returns Annex-B video, and waits for the next
   keyframe after a sequence gap.
 * **RDT**: 20-byte header with wire magic `5a 97 c2 f1` on IOTC channel 1.
-  Server data is type `0x02`, client data/ack type `0x46`, heartbeat `0x01`.
-  `MAVLink` frames are carried as RDT data; battery/status works this way.
+  Data is type `0x02` in both directions and is acknowledged with `0x46`;
+  heartbeat `0x01` is acknowledged with `0x41`. `MAVLink` frames travel as RDT
+  data. The robot accepts data sent as `0x46` at the transport level and then
+  discards it without acknowledgement, so commands sent that way do nothing;
+  the client counts acknowledgements and reports a command that gets none.
 
 ## Validation status
 
-Every change in this repository was run against a real EBO SE before being
-committed: `cargo clippy --all-targets`, `cargo test`, then `ebo status`, a
-`ebo stream` session driving `move`/`action` commands over stdin with the
-output decoded by `ffmpeg`, and a one-shot `ebo move`.
+Every change is run against a real EBO SE before it is committed:
+`cargo clippy --all-targets`, `cargo test`, then one `ebo stream` session that
+drives `move` and `action` commands over stdin, with the video decoded by
+`ffmpeg` and compared frame to frame to confirm the robot actually moved.
 
 Verified on hardware:
 
-* automatic high-port discovery and session setup (the robot moved from UDP
-  port 47340 to 39418 between boots; the scan found the new port, in 7
-  seconds);
-* plaintext AV login and the full `0x32a`/`0x1ff`/`0x9936`/`0x300` start
-  sequence with no `start_token` configured, i.e. without the `0x9930` message
-  (video, audio and battery status all work without it on this unit);
-* 848x480 HEVC video, decoded cleanly with `ffmpeg` (360-423 frames in a
-  16-second run, zero decoder errors); incomplete chunks are dropped and the
-  client resynchronizes on the next keyframe;
-* G.711 audio output and interactive `move`/`action`/`stop` commands while
-  streaming, with media continuing to flow during a timed move;
-* RDT battery/status and successful `stop` / `eyes-on` actions;
-* session release on exit, and the robot's behaviour when it is not honoured:
-  see the note on repeated reconnections under *Usage*.
+* discovery by port scan -- 3 s with `robot_ip` set, 7 s over 14 LAN
+  neighbours without it. The robot was probed directly on port 32761 and never
+  answered, so the classic TUTK port is not a fallback;
+* plaintext AV login and the `0x32a`/`0x1ff`/`0x9936`/`0x300` start sequence
+  with no `start_token`, i.e. without the `0x9930` message;
+* 848x480 HEVC decoded by `ffmpeg` with zero errors, and G.711 audio;
+* control: the robot acknowledges every RDT data packet it accepts, and echoes
+  back every parameter write;
+* motion: a 900 ms turn in place changes the camera view (11-20 dB PSNR
+  between frames, against 36 dB while stationary);
+* `action dock`: the robot drove back to its dock unaided and charging resumed;
+* battery percent, charging flag and pack voltage (4.10 V at 90%);
+* session release, and the robot's behaviour when one is still open: it stops
+  answering discovery for over a minute.
 
 Verified locally, without a robot:
 
-* IOTC obfuscation against vectors from the public go2rtc implementation
-  (`tests` in `transcode.rs`);
-* IOTC discovery/session/data framing, and the RDT hello/data/ack exchange,
+* IOTC obfuscation against vectors from the public go2rtc implementation;
+* IOTC discovery/session/data framing and the RDT hello/data/ack exchange
   against a mock robot (`tests/iotc_mock.rs`, `tests/rdt_mock.rs`);
-* `MAVLink` motor/parameter/command frames against known reference frames;
-* AV short/long chunk-header parsing, frame-info validation, multi-chunk
-  reassembly, and the keyframe resynchronization after a sequence gap;
-* the `0x9930` wrapper against a known payload layout, including its length
-  boundary and expiry check.
+* `MAVLink` motor/parameter/command frames against known reference frames, and
+  battery and parameter replies against payloads captured from the robot;
+* AV chunk-header parsing, frame-info validation, multi-chunk reassembly and
+  keyframe resynchronization after a sequence gap;
+* the `0x9930` wrapper, including its length boundary and expiry check.
 
-**Not exercised on hardware: credential discovery over UDP 9989/TCP 9990.** The
-robot refuses TCP 9990 while it is linked to an account, so this path can only
-be tested against an unlinked robot in pairing mode. It fails fast and says so.
+Not verified:
 
-Run with `RUST_LOG=debug` (or `RUST_LOG=trace` for packet-level logs).
+* **credential discovery over UDP 9989 / TCP 9990.** The robot refuses TCP 9990
+  while it is linked to an account, so this needs an unlinked robot in pairing
+  mode. It fails fast and says so;
+* the physical effect of `night-on`/`night-off` (accepted and echoed by the
+  robot, but no visible change in a lit room) and of the avoidance, fall-arrest,
+  patrol and sleep parameters.
+
+Run with `RUST_LOG=debug` for the messages this client does not decode, which
+are logged with their payload, or `RUST_LOG=trace` for packet-level logs.
 
 ## Limitations
 
 * **LAN only.** No TUTK master server, relay, NAT traversal, cloud account or
   remote access.
-* One AV session at a time. Stop any other TUTK client first, or a login can
-  appear to hang; repeated quick reconnections cost video until the robot frees
-  its encoder. See *Usage*.
-* The robot must be reachable on the same subnet. Set `robot_ip` to enable the
-  high-port scan; without it, only the classic discovery ports and subnet
-  sweep are used.
+* One session at a time. The robot stops answering discovery while a session is
+  open and for over a minute after it closes, so back-to-back runs fail at
+  discovery. Repeated quick reconnections also cost video until the robot frees
+  its encoder.
+* Audio is listen-only; there is no speaker output and no volume control. The
+  robot echoes any parameter name back, including ones it does not have, so
+  guessing a volume parameter cannot be validated. Probing with `raw` is not
+  free either: after a batch of writes with invented names and values, the
+  robot stopped answering discovery on every UDP port while still replying to
+  ping, and needed a power cycle.
+* No Wi-Fi signal or other link status: the control channel carries only the
+  battery message, a 2-byte state message and a 20-byte message that are not
+  decoded.
+* Scheduled or autonomous patrol rounds are not implemented; only the patrol
+  on/off parameter.
 * Some firmware may require the optional `0x9930` message; without a
   `start_token` media may not start on such units, while discovery, status and
   control continue to work.
+
 ## Legal
 
 This is an independent interoperability project, not affiliated with or

@@ -18,12 +18,13 @@ identity = "00000000-0000-0000-0000-000000000000"
 # built-in default; a wrong value prevents discovery and session setup.
 auth_key = "3C7VTIGz"
 
-# Optional, recommended. Robot LAN address. Without it discovery falls back to
-# broadcast, ARP and a subnet sweep, and the high-port scan is unavailable.
+# Optional, recommended. Robot LAN address. Without it, every LAN neighbour is
+# scanned for the robot instead, which takes a few seconds longer.
 # robot_ip = "192.168.1.50"
 
-# Optional. Robot IOTC UDP port. The firmware picks a high port at boot and the
-# client scans for it when robot_ip is set; set this to skip the scan.
+# Optional and discouraged. Robot IOTC UDP port. The firmware picks a new high
+# port on every boot, so a pinned value goes stale; leave it unset and the port
+# is found by scanning.
 # robot_port = 39418
 
 # Optional. Enabot numeric user id, used only by `ebo discover`.
