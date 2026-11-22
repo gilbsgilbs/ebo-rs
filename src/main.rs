@@ -771,27 +771,35 @@ async fn snapshot_cmd(
     timeout: u64,
 ) -> Result<()> {
     let start = tokio::time::Instant::now();
-    let frame = wait_for(robot, Duration::from_secs(timeout), |event| match event {
+    let (frame, codec) = wait_for(robot, Duration::from_secs(timeout), |event| match event {
         Event::Media(Media::Video {
             data,
+            codec,
             keyframe: true,
-            ..
-        }) => Some(data.clone()),
+        }) => Some((data.clone(), *codec)),
         _ => None,
     })
     .await
     .context("no keyframe arrived")?;
     std::fs::write(out, &frame).with_context(|| format!("write {}", out.display()))?;
     println!(
-        "{} ({} bytes, {:?})",
+        "{} ({}, {} bytes, {:?})",
         out.display(),
+        describe_video((codec, ebo_rs::sps::dimensions(codec, &frame))),
         frame.len(),
         start.elapsed()
     );
     if jpeg {
+        // A bare keyframe has no container, so ffmpeg has to be told which
+        // elementary stream it is; `ebo codec` decides that, not this command.
+        let format = match codec {
+            0x4e => "h264",
+            0x50 => "hevc",
+            other => anyhow::bail!("no ffmpeg format for codec {other:#04x}"),
+        };
         let image = out.with_extension("jpg");
         let status = std::process::Command::new("ffmpeg")
-            .args(["-v", "error", "-f", "hevc", "-i"])
+            .args(["-v", "error", "-f", format, "-i"])
             .arg(out)
             .args(["-frames:v", "1", "-y"])
             .arg(&image)
@@ -866,9 +874,33 @@ fn stats_summary(stats: StreamStats, elapsed: Duration) -> String {
 /// Stream for a while and report what arrived.
 async fn stats_cmd(robot: &mut Robot, seconds: u64) -> Result<()> {
     let start = tokio::time::Instant::now();
-    pump(robot, Duration::from_secs(seconds), |_| {}).await?;
+    let mut format = None;
+    pump(robot, Duration::from_secs(seconds), |event| {
+        if let Event::Media(Media::Video {
+            data,
+            codec,
+            keyframe: true,
+        }) = event
+        {
+            format = format.or(Some((codec, ebo_rs::sps::dimensions(codec, &data))));
+        }
+    })
+    .await?;
     println!("{}", stats_summary(robot.stats(), start.elapsed()));
+    if let Some(format) = format {
+        println!("video     {}", describe_video(format));
+    }
     Ok(())
+}
+
+/// The codec and, when the parameter set gave one, the picture size. The robot
+/// has no getter for the size, so a stream that carried no keyframe cannot say.
+fn describe_video((codec, size): (u8, Option<(u32, u32)>)) -> String {
+    let codec = ebo_rs::tutk::av::codec_name(codec);
+    match size {
+        Some((width, height)) => format!("{codec} {width}x{height}"),
+        None => codec.to_string(),
+    }
 }
 
 /// Send one `IOCtrl` and print the reply, or listen for a while. The reply
@@ -948,7 +980,7 @@ async fn stream_cmd(
         Some(path) => Some(tokio::fs::File::create(&path).await?),
         None => None,
     };
-    let mut video_codec = None;
+    let mut video_format = None;
     let mut audio_codec = None;
     let started = tokio::time::Instant::now();
     let mut last_stats = started;
@@ -958,11 +990,17 @@ async fn stream_cmd(
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             event = robot.next_event() => match event? {
-                Event::Media(Media::Video { data, codec, .. }) => {
-                    // The robot re-encodes when the quality level changes, so
-                    // the codec is reported on every change, not just once.
-                    if video_codec.replace(codec) != Some(codec) {
-                        tracing::info!("video codec: {}", ebo_rs::tutk::av::codec_name(codec));
+                Event::Media(Media::Video { data, codec, keyframe }) => {
+                    // The robot re-encodes when the quality level or the
+                    // encoder changes, so this is reported on every change,
+                    // not just once. Only a keyframe carries the parameter set
+                    // the size is read from, and the stream always starts with
+                    // one.
+                    if keyframe {
+                        let format = (codec, ebo_rs::sps::dimensions(codec, &data));
+                        if video_format.replace(format) != Some(format) {
+                            tracing::info!("video codec: {}", describe_video(format));
+                        }
                     }
                     stdout.write_all(&data).await?;
                     stdout.flush().await?;

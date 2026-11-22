@@ -16,6 +16,7 @@ external SDK is required at runtime.
 | Stream quality | `ebo quality get` / `ebo quality set auto\|high\|medium\|low`; `high` is 1080p, the rest 480p |
 | Video encoder | `ebo codec get` / `ebo codec set h264\|h265`; the robot keeps the choice across sessions |
 | Throughput and loss | `ebo stats`, and a summary at the end of `ebo stream` |
+| Picture size | Read from the keyframe's parameter set, since the robot has no getter for it; reported by `ebo stats` and logged by `ebo stream` |
 | Drive | Forward/back and turn, as timed pulses; the robot confirms every frame |
 | Speed | `--speed` per command, or `speed` in the configuration file. `ebo speed set 0..100` writes the robot's stored level, which it echoes back; no effect on travel was measurable |
 | Dock | `action dock`; the robot searches for the station and parks itself, about 15 s |
@@ -40,6 +41,7 @@ where *Validation status* says so.
 | `tutk::rdt` | RDT packet layer used for `MAVLink` control/status |
 | `ebo::mavlink` | `MAVLink` v1/v2 frame scanning, plus the EBO's motor, parameter, dock, battery and credential messages |
 | `ebo::discover` | Local credential discovery: UDP 9989 announcement + `MAVLink` `UID_REQUEST` over TCP 9990 |
+| `sps` | Picture size from an H.265 or H.264 sequence parameter set |
 | `ebo::start_token` | Optional `0x9930` JWT wrapper (AES-256-CFB, static key from the ROLA app) |
 
 ## Credentials and static strings
@@ -163,7 +165,7 @@ ebo quality set low
 ebo codec get
 ebo codec set h264
 
-# Throughput, frame rate and loss
+# Throughput, frame rate, loss and the encoded picture size
 ebo stats --seconds 15
 
 # Video: raw Annex-B on stdout, commands on stdin
@@ -352,8 +354,16 @@ Verified on hardware:
   4096 kbit/s) and does deliver 1920x1080. The robot holds its outgoing rate
   near 450 kbit/s whatever the level, so 1080p costs frame rate rather than
   bandwidth: 181 frames in 30 s against 536 at 848x480, both decoding without
-  an error. `auto` is accepted and currently behaves as a third 848x480
+  an error. 1080p is the less reliable of the two, though -- a frame spans many
+  more chunks, so one lost chunk costs more: one capture lost nothing and
+  another lost 36% of the frames the robot numbered, where 848x480 has lost at
+  most 5 of 541. `auto` is accepted and currently behaves as a third 848x480
   policy at a lower bitrate; no automatic switch has been observed;
+* picture size: `ebo stats`, `ebo stream` and `ebo snapshot` read it from the
+  keyframe's parameter set, and it agrees with `ffprobe` on both levels --
+  `H265 848x480` at medium and `H265 1920x1080` at high. No `IOCtrl` reports
+  it: the quality reply names a channel and a bitrate, and the resolution
+  getters the SDK defines (`0x9966`, `0x0325`) go unanswered;
 * the encoder selection: the robot encodes H.265 by default on every level
   (`ffprobe` reports `hevc`, and the frame-info trailer's codec id is 0x50).
   `ebo codec set h264` is answered `result 1`, `ebo codec get` reports it back
@@ -372,6 +382,9 @@ Verified locally, without a robot:
   battery and parameter replies against payloads captured from the robot;
 * AV chunk-header parsing, frame-info validation, multi-chunk reassembly and
   keyframe resynchronization after a sequence gap;
+* the picture size read out of H.265 and H.264 parameter sets captured from the
+  robot, at both resolutions, against what `ffprobe` reports for the same
+  streams;
 * the `0x9930` wrapper, including its length boundary and expiry check.
 
 Not verified:
