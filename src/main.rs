@@ -15,8 +15,10 @@ use ebo_rs::ebo::discover;
 use ebo_rs::ebo::mavlink::Status;
 use ebo_rs::robot::{Action, Command, Event, Robot};
 use ebo_rs::tutk::av::{
-    IOTYPE_QUALITY_GET, IOTYPE_QUALITY_GET_REPLY, IOTYPE_QUALITY_SET, IOTYPE_QUALITY_SET_REPLY,
-    Media, Quality, StreamStats, quality_set_payload,
+    Encoding, IOTYPE_ENCODING_GET, IOTYPE_ENCODING_GET_REPLY, IOTYPE_ENCODING_SET,
+    IOTYPE_ENCODING_SET_REPLY, IOTYPE_QUALITY_GET, IOTYPE_QUALITY_GET_REPLY, IOTYPE_QUALITY_SET,
+    IOTYPE_QUALITY_SET_REPLY, Media, Quality, StreamStats, codec_name, encoding_set_payload,
+    quality_set_payload,
 };
 
 #[derive(Debug, Parser)]
@@ -111,6 +113,12 @@ enum Cmd {
         command: QualityCmd,
     },
 
+    /// Read or set which encoder the robot uses.
+    Codec {
+        #[command(subcommand)]
+        command: CodecCmd,
+    },
+
     /// Save one still image from the camera.
     Snapshot {
         /// Where to write the raw keyframe.
@@ -170,6 +178,31 @@ enum VolumeCmd {
 /// Parse a stored speed level in `0..=100`.
 fn level_parser(value: &str) -> std::result::Result<f32, String> {
     parse_in_range(value, 0.0, 100.0)
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum CodecCmd {
+    /// Print which encoder the robot is using.
+    Get,
+    /// Select the encoder. The robot keeps the choice across sessions.
+    Set { codec: VideoCodec },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum VideoCodec {
+    H264,
+    H265,
+}
+
+impl VideoCodec {
+    /// The value the encoding `IOCtrl` carries, which is not the codec id the
+    /// frame trailer reports.
+    fn encode_type(self) -> i32 {
+        match self {
+            Self::H264 => 0,
+            Self::H265 => 1,
+        }
+    }
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -296,6 +329,9 @@ enum Task {
     Quality {
         command: QualityCmd,
     },
+    Codec {
+        command: CodecCmd,
+    },
     Snapshot {
         out: PathBuf,
         jpeg: bool,
@@ -395,6 +431,7 @@ fn task_from(command: Cmd) -> Result<Task> {
             hex::decode(hex.trim()).context("hex decode")?,
         )),
         Cmd::Quality { command } => Task::Quality { command },
+        Cmd::Codec { command } => Task::Codec { command },
         Cmd::Snapshot { out, jpeg, timeout } => Task::Snapshot { out, jpeg, timeout },
         Cmd::Stats { seconds } => Task::Stats { seconds },
         Cmd::Ioctl {
@@ -475,6 +512,7 @@ async fn main() -> Result<()> {
             stream_cmd(&mut robot, &commands, audio_out, quiet).await
         }
         Task::Quality { command } => quality_cmd(&mut robot, command).await,
+        Task::Codec { command } => codec_cmd(&mut robot, command).await,
         Task::Snapshot { out, jpeg, timeout } => {
             snapshot_cmd(&mut robot, &out, jpeg, timeout).await
         }
@@ -693,6 +731,33 @@ async fn quality_cmd(robot: &mut Robot, command: QualityCmd) -> Result<()> {
         } else {
             ""
         }
+    );
+    Ok(())
+}
+
+/// Read or set the encoder and print the robot's answer.
+async fn codec_cmd(robot: &mut Robot, command: CodecCmd) -> Result<()> {
+    let (io_type, payload, reply_type) = match command {
+        CodecCmd::Get => (IOTYPE_ENCODING_GET, vec![0u8; 8], IOTYPE_ENCODING_GET_REPLY),
+        CodecCmd::Set { codec } => (
+            IOTYPE_ENCODING_SET,
+            encoding_set_payload(codec.encode_type()).to_vec(),
+            IOTYPE_ENCODING_SET_REPLY,
+        ),
+    };
+    robot.send_io(io_type, &payload).await?;
+    let data = wait_for(robot, REPLY_TIMEOUT, |event| match event {
+        Event::IoCtrl { io_type, data } if *io_type == reply_type => Some(data.clone()),
+        _ => None,
+    })
+    .await
+    .context("the robot did not answer the encoding request")?;
+    let encoding = Encoding::decode(&data).context("the encoding reply was too short")?;
+    println!(
+        "encoder {} (type {}), result {}",
+        codec_name(encoding.codec()),
+        encoding.encode_type,
+        encoding.result
     );
     Ok(())
 }

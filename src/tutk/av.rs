@@ -230,6 +230,52 @@ impl Quality {
     }
 }
 
+/// EBO encoder selection, the ids behind the app's own encoder dialog: set,
+/// set reply, get, get reply.
+pub const IOTYPE_ENCODING_SET: u32 = 0x9960;
+pub const IOTYPE_ENCODING_SET_REPLY: u32 = 0x9961;
+pub const IOTYPE_ENCODING_GET: u32 = 0x9962;
+pub const IOTYPE_ENCODING_GET_REPLY: u32 = 0x9963;
+
+/// Which encoder the robot is using, from an encoding get or set reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Encoding {
+    /// 0 is H264 and 1 is H265, which is not the trailer's codec numbering.
+    pub encode_type: i32,
+    pub result: i32,
+}
+
+impl Encoding {
+    /// Read the 12-byte reply: three little-endian `i32`, the last unused.
+    #[must_use]
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        let mut field = data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(i32::from_le_bytes);
+        Some(Self {
+            encode_type: field.next()?,
+            result: field.next()?,
+        })
+    }
+
+    /// The codec id the frame trailer carries for this encoder.
+    #[must_use]
+    pub fn codec(self) -> u8 {
+        if self.encode_type == 0 { 0x4e } else { 0x50 }
+    }
+}
+
+/// Payload of an encoding set: the type, then eight zero bytes.
+#[must_use]
+pub fn encoding_set_payload(encode_type: i32) -> [u8; 12] {
+    let mut payload = [0u8; 12];
+    payload[0..4].copy_from_slice(&encode_type.to_le_bytes());
+    payload
+}
+
 /// Payload of a quality set: channel, bitrate, then 1.
 #[must_use]
 pub fn quality_set_payload(channel: i32, bitrate: i32) -> [u8; 12] {
@@ -991,6 +1037,21 @@ mod tests {
         assert!(!quality.switched());
         assert_eq!(Quality::decode(&bytes[..12]), None);
         assert_eq!(quality_set_payload(3, 768)[4..8], 768i32.to_le_bytes());
+    }
+
+    /// Replies captured from the robot, before and after setting H264.
+    #[test]
+    fn encoding_reply_is_decoded() {
+        let h265 = hex::decode("010000000100000000000000").expect("hex");
+        let h264 = hex::decode("000000000100000000000000").expect("hex");
+        let decoded = Encoding::decode(&h265).expect("encoding");
+        assert_eq!(decoded.encode_type, 1);
+        assert_eq!(decoded.result, 1);
+        assert_eq!(decoded.codec(), 0x50);
+        assert_eq!(Encoding::decode(&h264).expect("encoding").codec(), 0x4e);
+        assert_eq!(Encoding::decode(&h265[..4]), None);
+        assert_eq!(encoding_set_payload(0), [0u8; 12]);
+        assert_eq!(encoding_set_payload(1)[0..4], 1i32.to_le_bytes());
     }
 
     /// An `IOCtrl` this client builds must read back as one, with the body cut

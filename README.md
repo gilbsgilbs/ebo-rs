@@ -8,12 +8,13 @@ external SDK is required at runtime.
 
 | Capability | State |
 |------------|-------|
-| Video | H.265 Annex-B on stdout; 848x480, or 1920x1080 at the `high` quality level |
+| Video | H.265 or H.264 Annex-B on stdout; 848x480, or 1920x1080 at the `high` quality level |
 | Audio in (microphone) | G.711 A-law, listen-only; `audio off`/`audio on` stop and restart the feed |
 | Audio out (speaker) | Not implemented |
 | Speaker volume | `ebo volume set 0..100` writes `audio-call_volume` and the robot echoes it back; with no speaker output there is nothing to hear it on |
 | Still image | `ebo snapshot`, the first keyframe, with an optional JPEG through `ffmpeg` |
 | Stream quality | `ebo quality get` / `ebo quality set auto\|high\|medium\|low`; `high` is 1080p, the rest 480p |
+| Video encoder | `ebo codec get` / `ebo codec set h264\|h265`; the robot keeps the choice across sessions |
 | Throughput and loss | `ebo stats`, and a summary at the end of `ebo stream` |
 | Drive | Forward/back and turn, as timed pulses; the robot confirms every frame |
 | Speed | `--speed` per command, or `speed` in the configuration file. `ebo speed set 0..100` writes the robot's stored level, which it echoes back; no effect on travel was measurable |
@@ -158,10 +159,14 @@ ebo snapshot --out shot.h265 --jpeg
 ebo quality get
 ebo quality set low
 
+# Which encoder the robot uses. The robot keeps this across sessions
+ebo codec get
+ebo codec set h264
+
 # Throughput, frame rate and loss
 ebo stats --seconds 15
 
-# Video: raw H.265 Annex-B on stdout, commands on stdin
+# Video: raw Annex-B on stdout, commands on stdin
 ebo stream > /tmp/ebo.h265
 ```
 
@@ -349,10 +354,12 @@ Verified on hardware:
   bandwidth: 181 frames in 30 s against 536 at 848x480, both decoding without
   an error. `auto` is accepted and currently behaves as a third 848x480
   policy at a lower bitrate; no automatic switch has been observed;
-* the video is H.265 on every level (`ffprobe` reports `hevc`, and the
-  frame-info trailer's codec id is 0x50). The robot will also encode H.264
-  (0x4e) when asked through an `IOCtrl` this client does not expose, and the
-  client reports whichever codec the trailer carries;
+* the encoder selection: the robot encodes H.265 by default on every level
+  (`ffprobe` reports `hevc`, and the frame-info trailer's codec id is 0x50).
+  `ebo codec set h264` is answered `result 1`, `ebo codec get` reports it back
+  across sessions, and the next stream arrives as H.264 -- 211 frames of
+  `codec_name=h264` at 848x480 in 20 s, with `ebo stream` logging the codec the
+  trailer carries. Setting H.265 again restores it;
 * session release, and discovery under repetition: six consecutive runs 15 s
   apart all found the robot, in 3-11 s.
 
