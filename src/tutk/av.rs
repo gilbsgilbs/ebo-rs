@@ -879,9 +879,10 @@ impl VideoAssembler {
         if keyframe {
             self.synced = true;
         }
+        let codec = data[data.len() - FRAME_INFO_LEN];
         Some(Media::Video {
             data: strip_frame_info(data),
-            codec: 0x50,
+            codec,
             keyframe,
         })
     }
@@ -1097,6 +1098,18 @@ mod tests {
                 assert_eq!(codec, 0x50);
                 assert!(keyframe);
             }
+            Media::Audio { .. } => panic!("unexpected audio frame"),
+        }
+    }
+
+    #[test]
+    fn the_codec_comes_from_the_trailer() {
+        let mut v = VideoAssembler::default();
+        let mut body = video_body(b"frame", true, 1);
+        let codec_at = body.len() - FRAME_INFO_LEN;
+        body[codec_at] = 0x4e; // H264
+        match push(&mut v, &media_payload(CHANNEL_VIDEO, 0x01, 7, 1, 0, &body)).expect("frame") {
+            Media::Video { codec, .. } => assert_eq!(codec, 0x4e),
             Media::Audio { .. } => panic!("unexpected audio frame"),
         }
     }

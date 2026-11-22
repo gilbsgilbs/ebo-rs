@@ -883,8 +883,8 @@ async fn stream_cmd(
         Some(path) => Some(tokio::fs::File::create(&path).await?),
         None => None,
     };
-    let mut video_frames = 0u64;
-    let mut audio_frames = 0u64;
+    let mut video_codec = None;
+    let mut audio_codec = None;
     let started = tokio::time::Instant::now();
     let mut last_stats = started;
     let mut last = StreamStats::default();
@@ -893,19 +893,19 @@ async fn stream_cmd(
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             event = robot.next_event() => match event? {
-                Event::Media(Media::Video { data, codec, keyframe }) => {
-                    if video_frames == 0 {
-                        tracing::info!("video codec: {}{}", ebo_rs::tutk::av::codec_name(codec), if keyframe { " (keyframe)" } else { "" });
+                Event::Media(Media::Video { data, codec, .. }) => {
+                    // The robot re-encodes when the quality level changes, so
+                    // the codec is reported on every change, not just once.
+                    if video_codec.replace(codec) != Some(codec) {
+                        tracing::info!("video codec: {}", ebo_rs::tutk::av::codec_name(codec));
                     }
                     stdout.write_all(&data).await?;
                     stdout.flush().await?;
-                    video_frames += 1;
                 }
                 Event::Media(Media::Audio { data, codec, flags }) => {
-                    if audio_frames == 0 {
+                    if audio_codec.replace(codec) != Some(codec) {
                         tracing::info!("audio codec: {}", ebo_rs::tutk::av::audio_codec_name(codec));
                     }
-                    audio_frames += 1;
                     if let Some(f) = audio.as_mut() {
                         f.write_all(&[codec, flags]).await?;
                         f.write_all(&u16::try_from(data.len())?.to_le_bytes()).await?;

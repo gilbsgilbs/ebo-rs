@@ -13,7 +13,7 @@ external SDK is required at runtime.
 | Audio out (speaker) | Not implemented |
 | Speaker volume | `ebo volume set 0..100` writes `audio-call_volume` and the robot echoes it back; with no speaker output there is nothing to hear it on |
 | Still image | `ebo snapshot`, the first keyframe, with an optional JPEG through `ffmpeg` |
-| Stream quality | `ebo quality get` / `ebo quality set auto\|high\|medium\|low`; `high` is accepted but delivered no video here |
+| Stream quality | `ebo quality get` / `ebo quality set auto\|high\|medium\|low`; `high` is the app's 1080p level and completes no frame on this link |
 | Throughput and loss | `ebo stats`, and a summary at the end of `ebo stream` |
 | Drive | Forward/back and turn, as timed pulses; the robot confirms every frame |
 | Speed | `--speed` per command, or `speed` in the configuration file. `ebo speed set 0..100` writes the robot's stored level, which it echoes back; no effect on travel was measurable |
@@ -338,12 +338,18 @@ Verified on hardware:
   numbered never arrived (310 of 701), measured from the frame-info counter;
 * `ebo snapshot`: an 848x480 keyframe written 4.4 s after the command, decoded
   to JPEG with the full luma range;
-* stream quality: `low` and `medium` are set, echoed back and deliver video.
-  `high` (channel 1, 4096 kbit/s) is accepted and echoed, and then no video
-  arrives at all -- 0 frames in two separate 20 s sessions while audio and
-  status kept flowing and the client re-sent the stream start four times.
-  Either channel 1 is not delivered to this client or the link cannot carry
-  4096 kbit/s; it was losing 45-88% at 1500;
+* stream quality: `low` and `medium` are 480p, and both are set, echoed back
+  and deliver video. `high` is the app's 1080p level (channel 1,
+  4096 kbit/s). The robot does send it -- 3017 datagrams in 30 s, against
+  2663 for the same capture at medium -- but not one frame completes: a 1080p
+  keyframe spans 105 chunks where 480p needs 43, a frame is discarded whole
+  when any chunk is missing, and no delta frame can be emitted before a
+  keyframe has arrived. Audio and status keep flowing throughout. The lost
+  datagrams never reach the host, which is not a local buffer problem:
+  `UdpRcvbufErrors` does not move during a capture;
+* the video is H.265 on every level (`ffprobe` reports `hevc`, and the
+  frame-info trailer's codec id is 0x50). The robot can also send H.264
+  (0x4e), which the client reports but has never been seen to use;
 * session release, and discovery under repetition: six consecutive runs 15 s
   apart all found the robot, in 3-11 s.
 
