@@ -3,9 +3,11 @@
 //! The EBO SE uses TUTK's plaintext AV path. After the AV login the robot
 //! sends media packets with an 8-byte or 16-byte header (flag bit 3), followed
 //! by a chunk header and payload. A media frame may span several chunks; its
-//! last 16 bytes are the frame-info trailer. The chunk sequence number detects
-//! loss: after a gap the client drops the incomplete frame and waits for the
-//! next keyframe rather than emitting corrupt video.
+//! last 16 bytes are the frame-info trailer. Audio and video share the chunk
+//! sequence counter, so it only detects loss between the chunks of one frame;
+//! a whole frame lost shows up in the trailer's own frame counter. Either way
+//! the client drops what is incomplete and waits for the next keyframe rather
+//! than emitting video a decoder cannot use.
 
 use std::time::Duration;
 
@@ -773,9 +775,13 @@ fn audio_frame(chunk: &MediaChunk<'_>) -> Option<Media> {
 
 /// Length of the per-frame trailer the EBO appends to media payloads.
 const FRAME_INFO_LEN: usize = 16;
-/// Offset of the trailer's frame counter, which increments by one per frame.
-/// `[12..16]` holds a 33 ms timestamp.
+/// Offset of the trailer's frame counter, which increments by one per frame
+/// and wraps at [`FRAME_WRAP`]. `[12..16]` holds a millisecond timestamp.
 const FRAME_NUMBER_AT: usize = 8;
+
+/// The robot's frame counter wraps here, as the app's own decoder assumes.
+/// Without the modulo every wrap reads as four billion missing frames.
+const FRAME_WRAP: u32 = 512;
 
 fn frame_number(fi: &[u8]) -> u32 {
     let bytes: [u8; 4] = fi[FRAME_NUMBER_AT..FRAME_NUMBER_AT + 4]
@@ -811,8 +817,8 @@ struct VideoAssembler {
     resyncs: u64,
 }
 
-/// Largest frame gap counted as loss. A reordered or restarted counter would
-/// otherwise read as billions of missing frames.
+/// Largest frame gap counted as loss, so that a counter restart is not
+/// reported as hundreds of missing frames.
 const MAX_PLAUSIBLE_GAP: u64 = 300;
 
 impl VideoAssembler {
@@ -854,10 +860,12 @@ impl VideoAssembler {
             return None;
         }
 
-        let data = std::mem::take(&mut self.frame);
+        let mut data = std::mem::take(&mut self.frame);
         let keyframe = self.keyframe;
         self.active = false;
-        if data.len() <= FRAME_INFO_LEN || !valid_frame_info(&data[data.len() - FRAME_INFO_LEN..]) {
+        if data.len() <= FRAME_INFO_LEN
+            || !valid_frame_info(&data[data.len() - FRAME_INFO_LEN..], keyframe)
+        {
             tracing::debug!("AV frame missing trailer");
             self.synced = false;
             return None;
@@ -865,12 +873,12 @@ impl VideoAssembler {
         // A frame whose own chunks all arrived is still useless if the frame
         // it references was lost, which the trailer's counter is the only way
         // to see: audio shares the chunk sequence, so a gap there says nothing.
-        let number = frame_number(&data[data.len() - FRAME_INFO_LEN..]);
-        let missing = self
-            .next_frame
-            .map_or(0, |expected| u64::from(number.wrapping_sub(expected)));
+        let number = frame_number(&data[data.len() - FRAME_INFO_LEN..]) % FRAME_WRAP;
+        let missing = self.next_frame.map_or(0, |expected| {
+            u64::from(number.wrapping_sub(expected) % FRAME_WRAP)
+        });
         self.lost += missing.min(MAX_PLAUSIBLE_GAP);
-        self.next_frame = Some(number.wrapping_add(1));
+        self.next_frame = Some((number + 1) % FRAME_WRAP);
         if missing > 0 && !keyframe {
             tracing::debug!(number, "AV frame lost; waiting for a keyframe");
             self.desync();
@@ -879,9 +887,11 @@ impl VideoAssembler {
         if keyframe {
             self.synced = true;
         }
-        let codec = data[data.len() - FRAME_INFO_LEN];
+        let trailer_at = data.len() - FRAME_INFO_LEN;
+        let codec = data[trailer_at];
+        data.truncate(trailer_at);
         Some(Media::Video {
-            data: strip_frame_info(data),
+            data,
             codec,
             keyframe,
         })
@@ -896,26 +906,21 @@ impl VideoAssembler {
     }
 }
 
-fn valid_frame_info(fi: &[u8]) -> bool {
-    // EBO frame-info trailer, observed on the wire:
-    //   50 00 00 00 01 00 01 00 ...   keyframe
-    //   50 00 00 00 02 00 01 00 ...   P-frame
-    // Byte 4 is the frame type (it is not always 1), so only the stable
-    // structural fields are checked.
+/// Whether the last bytes of an assembled frame are the robot's trailer.
+///
+/// `fi[2]` is the robot's own key/delta flag, so it is checked against the
+/// chunk kind that delivered the frame: a trailer that contradicts the kind is
+/// a coincidence in the video data. The other bytes are not checked, because
+/// what they hold varies with things this client does not control: `fi[4]`
+/// counts the clients currently connected (1, 2 and 3 all seen), and `fi[6..8]`
+/// changes with the encoder's resolution (`01 00` at 848x480, `00 01` at
+/// 1920x1080).
+fn valid_frame_info(fi: &[u8], keyframe: bool) -> bool {
     fi.len() >= FRAME_INFO_LEN
         && is_video_codec(fi[0])
         && fi[1] == 0
+        && fi[2] == u8::from(keyframe)
         && fi[3] == 0
-        && fi[4] <= 2
-        && fi[6] == 1
-}
-
-fn strip_frame_info(mut data: Vec<u8>) -> Vec<u8> {
-    // The EBO appends a 16-byte frame-info trailer (codec at offset 0).
-    if data.len() > FRAME_INFO_LEN && valid_frame_info(&data[data.len() - FRAME_INFO_LEN..]) {
-        data.truncate(data.len() - FRAME_INFO_LEN);
-    }
-    data
 }
 
 fn is_video_codec(codec: u8) -> bool {
@@ -1040,8 +1045,7 @@ mod tests {
         let mut body = samples.to_vec();
         let mut info = [0u8; FRAME_INFO_LEN];
         info[0] = 0x50; // H265
-        info[4] = u8::from(!keyframe) + 1;
-        info[6] = 1;
+        info[2] = u8::from(keyframe);
         info[FRAME_NUMBER_AT..FRAME_NUMBER_AT + 4].copy_from_slice(&number.to_le_bytes());
         body.extend_from_slice(&info);
         body
@@ -1169,6 +1173,37 @@ mod tests {
         );
     }
 
+    /// The robot's frame counter wraps at 512, which a plain subtraction reads
+    /// as a four-billion-frame gap: every wrap then desynced the stream and
+    /// reported tens of percent of loss on a stream that had lost nothing.
+    #[test]
+    fn the_frame_counter_wraps() {
+        let mut v = VideoAssembler::default();
+        let delta = CHANNEL_VIDEO_DELTA;
+        let p = |n| video_body(b"delta", false, n);
+        let k = |n| video_body(b"key", true, n);
+
+        assert!(
+            push(
+                &mut v,
+                &media_payload(CHANNEL_VIDEO, 0x01, 0, 1, 0, &k(510))
+            )
+            .is_some()
+        );
+        assert!(push(&mut v, &media_payload(delta, 0x01, 1, 1, 0, &p(511))).is_some());
+        assert!(
+            push(&mut v, &media_payload(delta, 0x01, 2, 1, 0, &p(0))).is_some(),
+            "the frame after the wrap follows the one before it"
+        );
+        assert!(push(&mut v, &media_payload(delta, 0x01, 3, 1, 0, &p(1))).is_some());
+        assert_eq!(v.lost, 0);
+        assert_eq!(v.resyncs, 0);
+
+        // A real gap across the wrap is still a gap.
+        assert!(push(&mut v, &media_payload(delta, 0x01, 4, 1, 0, &p(5))).is_none());
+        assert_eq!(v.lost, 3);
+    }
+
     #[test]
     fn frame_without_a_valid_trailer_is_dropped() {
         let mut v = VideoAssembler::default();
@@ -1215,20 +1250,42 @@ mod tests {
         assert!(c.last);
     }
 
+    /// Trailers captured from the robot at every level it encodes.
     #[test]
     fn frame_info_validation() {
-        let keyframe: [u8; 16] = [
-            0x50, 0, 0, 0, 0x01, 0, 0x01, 0, 0xe7, 0x01, 0, 0, 0x92, 0x4b, 0x10, 0,
+        const KEY_480P: [u8; 16] = [
+            0x50, 0, 0x01, 0, 0x01, 0, 0x01, 0, 0x95, 0x01, 0, 0, 0x19, 0x80, 0x09, 0,
         ];
-        let pframe: [u8; 16] = [
-            0x50, 0, 0, 0, 0x02, 0, 0x01, 0, 0xe8, 0x01, 0, 0, 0xb3, 0x4b, 0x10, 0,
+        const DELTA_480P: [u8; 16] = [
+            0x50, 0, 0, 0, 0x01, 0, 0x01, 0, 0x96, 0x01, 0, 0, 0x3a, 0x80, 0x09, 0,
         ];
-        assert!(valid_frame_info(&keyframe));
-        assert!(valid_frame_info(&pframe));
-        let mut audio = keyframe;
+        const KEY_1080P: [u8; 16] = [
+            0x50, 0, 0x01, 0, 0x01, 0, 0, 0x01, 0x5d, 0x01, 0, 0, 0x88, 0x58, 0x0b, 0,
+        ];
+        // Two clients were connected, so fi[4] reads 2 rather than 1.
+        const DELTA_1080P: [u8; 16] = [
+            0x50, 0, 0, 0, 0x02, 0, 0, 0x01, 0x9e, 0, 0, 0, 0xaa, 0x3f, 0x0b, 0,
+        ];
+        // Three clients were connected, and the stream was H264.
+        const DELTA_H264: [u8; 16] = [
+            0x4e, 0, 0, 0, 0x03, 0, 0x01, 0, 0x01, 0x01, 0, 0, 0x69, 0x67, 0x1c, 0,
+        ];
+
+        assert!(valid_frame_info(&KEY_480P, true));
+        assert!(valid_frame_info(&KEY_1080P, true));
+        assert!(valid_frame_info(&DELTA_480P, false));
+        assert!(valid_frame_info(&DELTA_1080P, false));
+        assert!(valid_frame_info(&DELTA_H264, false));
+
+        assert!(
+            !valid_frame_info(&KEY_480P, false),
+            "a trailer that contradicts the chunk kind is not a trailer"
+        );
+        assert!(!valid_frame_info(&DELTA_480P, true));
+        let mut audio = DELTA_480P;
         audio[0] = 0x8a;
-        assert!(!valid_frame_info(&audio));
-        assert!(!valid_frame_info(&[0u8; 16]));
+        assert!(!valid_frame_info(&audio, false));
+        assert!(!valid_frame_info(&[0u8; 16], true));
     }
 
     #[test]

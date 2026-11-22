@@ -8,12 +8,12 @@ external SDK is required at runtime.
 
 | Capability | State |
 |------------|-------|
-| Video | H.265 848x480, Annex-B on stdout |
+| Video | H.265 Annex-B on stdout; 848x480, or 1920x1080 at the `high` quality level |
 | Audio in (microphone) | G.711 A-law, listen-only; `audio off`/`audio on` stop and restart the feed |
 | Audio out (speaker) | Not implemented |
 | Speaker volume | `ebo volume set 0..100` writes `audio-call_volume` and the robot echoes it back; with no speaker output there is nothing to hear it on |
 | Still image | `ebo snapshot`, the first keyframe, with an optional JPEG through `ffmpeg` |
-| Stream quality | `ebo quality get` / `ebo quality set auto\|high\|medium\|low`; `high` is the app's 1080p level and completes no frame on this link |
+| Stream quality | `ebo quality get` / `ebo quality set auto\|high\|medium\|low`; `high` is 1080p, the rest 480p |
 | Throughput and loss | `ebo stats`, and a summary at the end of `ebo stream` |
 | Drive | Forward/back and turn, as timed pulses; the robot confirms every frame |
 | Speed | `--speed` per command, or `speed` in the configuration file. `ebo speed set 0..100` writes the robot's stored level, which it echoes back; no effect on travel was measurable |
@@ -291,9 +291,13 @@ A few pieces are implemented here rather than pulled from a crate:
   unacknowledged, so the client re-sends it if no video arrives within three
   seconds, and `0x2ff`/`0x301` stop the streams on exit. Media chunks use
   a short or long header selected by flag bit 3 and carry a 16-bit sequence
-  number; video chunks carry 848x480 HEVC, audio is G.711. The client strips the
-  16-byte per-frame trailer, returns Annex-B video, and waits for the next
-  keyframe after a sequence gap.
+  number shared by audio and video, so a gap in it is only meaningful between
+  the chunks of one frame. Video is HEVC, audio is G.711. Each frame ends with
+  a 16-byte trailer holding the codec id, a key/delta flag the client checks
+  against the chunk kind that delivered the frame, and a frame counter that
+  wraps at 512 and is the only signal of a whole frame lost. The client strips
+  the trailer, returns Annex-B video, and waits for the next keyframe after a
+  gap.
 * **RDT**: 20-byte header with wire magic `5a 97 c2 f1` on IOTC channel 1.
   Data is type `0x02` in both directions and is acknowledged with `0x46`;
   heartbeat `0x01` is acknowledged with `0x41`. `MAVLink` frames travel as RDT
@@ -315,11 +319,11 @@ Verified on hardware:
   answered, so the classic TUTK port is not a fallback;
 * plaintext AV login and the `0x32a`/`0x1ff`/`0x9936`/`0x300` start sequence
   with no `start_token`, i.e. without the `0x9930` message;
-* 848x480 HEVC decoded by `ffmpeg` with zero errors -- 289 frames in a 22 s
-  session that included two turns -- and G.711 audio. The robot numbers about
-  35 frames a second and 44-58% of them never arrive; `ebo stats` counts that
-  from the frame-info trailer, and the lost frames are dropped rather than
-  passed on broken;
+* HEVC decoded by `ffmpeg` with zero errors and G.711 audio: 536 frames in a
+  30 s capture at 848x480, and 181 at 1920x1080. The robot numbers 30 frames a
+  second and almost all of them arrive -- 5 of 541 lost in that capture, none
+  in several others. `ebo stats` counts the losses from the frame-info trailer
+  and drops the affected frames rather than passing them on broken;
 * control: the robot acknowledges every RDT data packet it accepts, and echoes
   back every parameter write;
 * motion: a 900 ms turn in place changes the camera view (11-20 dB PSNR
@@ -338,18 +342,17 @@ Verified on hardware:
   numbered never arrived (310 of 701), measured from the frame-info counter;
 * `ebo snapshot`: an 848x480 keyframe written 4.4 s after the command, decoded
   to JPEG with the full luma range;
-* stream quality: `low` and `medium` are 480p, and both are set, echoed back
-  and deliver video. `high` is the app's 1080p level (channel 1,
-  4096 kbit/s). The robot does send it -- 3017 datagrams in 30 s, against
-  2663 for the same capture at medium -- but not one frame completes: a 1080p
-  keyframe spans 105 chunks where 480p needs 43, a frame is discarded whole
-  when any chunk is missing, and no delta frame can be emitted before a
-  keyframe has arrived. Audio and status keep flowing throughout. The lost
-  datagrams never reach the host, which is not a local buffer problem:
-  `UdpRcvbufErrors` does not move during a capture;
+* stream quality: every level is set, echoed back and delivers video. `low`
+  and `medium` are 848x480; `high` is the app's 1080p level (channel 1,
+  4096 kbit/s) and does deliver 1920x1080. The robot holds its outgoing rate
+  near 450 kbit/s whatever the level, so 1080p costs frame rate rather than
+  bandwidth: 181 frames in 30 s against 536 at 848x480, both decoding without
+  an error. `auto` is accepted and currently behaves as a third 848x480
+  policy at a lower bitrate; no automatic switch has been observed;
 * the video is H.265 on every level (`ffprobe` reports `hevc`, and the
-  frame-info trailer's codec id is 0x50). The robot can also send H.264
-  (0x4e), which the client reports but has never been seen to use;
+  frame-info trailer's codec id is 0x50). The robot will also encode H.264
+  (0x4e) when asked through an `IOCtrl` this client does not expose, and the
+  client reports whichever codec the trailer carries;
 * session release, and discovery under repetition: six consecutive runs 15 s
   apart all found the robot, in 3-11 s.
 
