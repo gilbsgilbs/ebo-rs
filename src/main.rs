@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use ebo_rs::config::Config;
 use ebo_rs::ebo::discover;
-use ebo_rs::ebo::mavlink::Status;
+use ebo_rs::ebo::mavlink::{ParamValue, Status};
 use ebo_rs::robot::{Action, Command, Event, Robot};
 use ebo_rs::tutk::av::{
     Encoding, IOTYPE_ENCODING_GET, IOTYPE_ENCODING_GET_REPLY, IOTYPE_ENCODING_SET,
@@ -378,6 +378,11 @@ enum StreamCmd {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
+    /// Start or stop the robot's video feed, keeping the session open.
+    Video {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
     /// End the stream.
     Quit,
 }
@@ -662,7 +667,7 @@ async fn param_cmd(
         .send(Command::SetParam {
             group: group.to_string(),
             key: key.to_string(),
-            value,
+            value: ParamValue::Number(value),
         })
         .await
         .context("send command")?;
@@ -1063,6 +1068,7 @@ fn parse_control_line(line: &str) -> std::result::Result<Command, clap::Error> {
         },
         StreamCmd::Action { action } => Command::Action(action),
         StreamCmd::Audio { state } => Command::Audio(state == "on"),
+        StreamCmd::Video { state } => Command::Video(state == "on"),
         StreamCmd::Raw { hex } => Command::RawMavlink(hex::decode(hex.trim()).map_err(|e| {
             clap::Error::raw(clap::error::ErrorKind::InvalidValue, format!("{e}\n"))
         })?),
@@ -1098,6 +1104,10 @@ mod tests {
         assert!(matches!(
             parse_control_line("quit").expect("quit"),
             Command::Quit
+        ));
+        assert!(matches!(
+            parse_control_line("video off").expect("video"),
+            Command::Video(false)
         ));
         assert!(parse_control_line("warp 9").is_err());
         assert!(parse_control_line("action not-an-action").is_err());

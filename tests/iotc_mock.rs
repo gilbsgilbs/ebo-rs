@@ -93,6 +93,7 @@ async fn discovery_session_and_data_roundtrip() {
         "ABC12345",
         Some(Ipv4Addr::LOCALHOST),
         Some(port),
+        None,
     )
     .await
     .expect("mock discovery/session");

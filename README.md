@@ -18,10 +18,10 @@ external SDK is required at runtime.
 | Throughput and loss | `ebo stats`, and a summary at the end of `ebo stream` |
 | Picture size | Read from the keyframe's parameter set, since the robot has no getter for it; reported by `ebo stats` and logged by `ebo stream` |
 | Drive | Forward/back and turn, as timed pulses; the robot confirms every frame |
-| Speed | `--speed` per command, or `speed` in the configuration file. `ebo speed set 0..100` writes the robot's stored level, which it echoes back; no effect on travel was measurable |
+| Speed | `--speed` per command, or `speed` in the configuration file. `ebo speed set 0..100` writes the robot's stored level, which scales every movement: at 1 the robot does not move |
 | Dock | `action dock`; the robot searches for the station and parks itself, about 15 s |
 | Undock | A short forward pulse, not a firmware command |
-| Night vision / IR | `action night-on` (night) / `action night-off` (day); accepted by the robot |
+| Night vision / IR | `action night-on` (night) / `action night-off` (day) |
 | Eyes, obstacle avoidance, fall arrest, patrol, sleep | Parameter writes, accepted by the robot |
 | Scheduled patrols | Not implemented; only patrol on/off |
 | Status | Battery percent, charging flag, pack voltage |
@@ -178,6 +178,7 @@ ebo stream > /tmp/ebo.h265
 move <forward> <turn> [milliseconds]   # both axes in -1..=1, negatives allowed
 action <name>
 audio on|off                           # start or stop the robot's microphone feed
+video on|off                           # start or stop the camera, keeping the session
 raw <hex>                              # a MAVLink frame, for probing
 stop
 quit
@@ -188,18 +189,11 @@ valid values rather than silently clamped. `ebo status` exits non-zero if the
 robot connects but reports no status, and a command the robot never
 acknowledges is an error rather than a silent no-op.
 
-Only one client can use the robot at a time, so stop any other TUTK client
-before running `ebo`. Back-to-back runs are fine otherwise: six consecutive
-`ebo status` runs 15 seconds apart all connected, taking 3-11 seconds each.
-
-`ebo` releases its session on exit, but the robot still reserves its video
-encoder for a while afterwards. Measured on the validated unit: reconnecting
-every ~12 seconds gives video for about two sessions, after which a session
-still logs in and carries audio and battery status but no video, and recovers
-after roughly a minute idle. The client re-sends the stream-start sequence and
-then says so explicitly rather than streaming silence. If you need continuous
-use, hold one session open with `ebo stream` and send commands on its stdin
-instead of reconnecting for each command.
+Run one client at a time. The robot accepts more, but they share its bandwidth:
+a second client lost 81% of its frames while the first one streamed.
+Reconnecting costs nothing, since `ebo` closes its session on exit. A client
+that is killed leaves its session open, and the robot keeps serving it for about
+a minute at the expense of the next one.
 
 The EBO chooses a high IOTC UDP port at boot and never answers the classic TUTK
 port 32761, so discovery is a port scan. With `robot_ip` set it scans that
@@ -326,13 +320,23 @@ Verified on hardware:
   answered, so the classic TUTK port is not a fallback;
 * plaintext AV login and the `0x32a`/`0x1ff`/`0x9936`/`0x300` start sequence
   with no `start_token`, i.e. without the `0x9930` message;
-* HEVC decoded by `ffmpeg` with zero errors and G.711 audio: 536 frames in a
-  30 s capture at 848x480, and 181 at 1920x1080. The robot numbers 30 frames a
-  second and almost all of them arrive -- 5 of 541 lost in that capture, none
-  in several others. `ebo stats` counts the losses from the frame-info trailer
-  and drops the affected frames rather than passing them on broken;
+* HEVC decoded by `ffmpeg` with zero errors, and G.711 audio. The robot sends 30
+  frames a second at both sizes, and almost all of them arrive. `ebo stats`
+  counts the losses from the frame-info trailer and drops the affected frames
+  rather than passing them on broken;
+* the flow of acknowledgements: the robot stops sending video and executing
+  commands until the chunks it sent are acknowledged. The client acknowledges
+  them every 50 ms, whether or not they complete a frame. Stopping and
+  restarting the video 12 times in two sessions brought the picture back within
+  0.2 s each time;
 * control: the robot acknowledges every RDT data packet it accepts, and echoes
   back every parameter write;
+* parameters: a number and a switch are different types on the wire, and the robot
+  stores a number sent as a switch as 1. The echo repeats the value sent, so
+  only a read (`MAVLink` message 226) shows the stored one. `control-speed`
+  reads back as written;
+* night vision: the picture is monochrome with `night-on` (mean saturation 0.0)
+  and in colour with `night-off` (9.8);
 * motion: a 900 ms turn in place changes the camera view (11-20 dB PSNR
   between frames, against 36 dB while stationary);
 * `action dock` from a position across the room: the robot searched for the
@@ -345,20 +349,22 @@ Verified on hardware:
   `0x322`, `0x325`, `0x344` and `0x330` draw no reply at all, so Wi-Fi status
   and device info are not available that way;
 * stream statistics: a 20 s session reported 391 video frames, which is exactly
-  what `ffprobe` counted in the captured file. 44% of the frames the robot
-  numbered never arrived (310 of 701), measured from the frame-info counter;
+  what `ffprobe` counted in the captured file;
 * `ebo snapshot`: an 848x480 keyframe written 4.4 s after the command, decoded
   to JPEG with the full luma range;
 * stream quality: every level is set, echoed back and delivers video. `low`
   and `medium` are 848x480; `high` is the app's 1080p level (channel 1,
-  4096 kbit/s) and does deliver 1920x1080. The robot holds its outgoing rate
-  near 450 kbit/s whatever the level, so 1080p costs frame rate rather than
-  bandwidth: 181 frames in 30 s against 536 at 848x480, both decoding without
-  an error. 1080p is the less reliable of the two, though -- a frame spans many
-  more chunks, so one lost chunk costs more: one capture lost nothing and
-  another lost 36% of the frames the robot numbered, where 848x480 has lost at
-  most 5 of 541. `auto` is accepted and currently behaves as a third 848x480
-  policy at a lower bitrate; no automatic switch has been observed;
+  4096 kbit/s) and does deliver 1920x1080. Measured over 14 s each:
+
+  | Level | Encoder | Rate | Frames | Lost |
+  |-------|---------|------|--------|------|
+  | `medium` | H.265 | 785 kbit/s | 29.8 fps | 1 of 419 |
+  | `high` | H.265 | 2109 kbit/s | 29.8 fps | 0 of 418 |
+  | `medium` | H.264 | 1373 kbit/s | 26.3 fps | 1 of 370 |
+  | `high` | H.264 | 3316 kbit/s | 22.9 fps | 43 of 365 |
+
+  `auto` is accepted and currently behaves as a third 848x480
+  policy at a lower bitrate, and no automatic switch has been observed;
 * picture size: `ebo stats`, `ebo stream` and `ebo snapshot` read it from the
   keyframe's parameter set, and it agrees with `ffprobe` on both levels --
   `H265 848x480` at medium and `H265 1920x1080` at high. No `IOCtrl` reports
@@ -370,8 +376,11 @@ Verified on hardware:
   across sessions, and the next stream arrives as H.264 -- 211 frames of
   `codec_name=h264` at 848x480 in 20 s, with `ebo stream` logging the codec the
   trailer carries. Setting H.265 again restores it;
-* session release, and discovery under repetition: six consecutive runs 15 s
-  apart all found the robot, in 3-11 s.
+* session release: the frame trailer counts the connected clients, and it reads 1
+  in each of four back-to-back sessions. Without the close packet it reads 1,
+  2, 3 and 4;
+* discovery under repetition: six consecutive runs 15 s apart all found the
+  robot, in 3-11 s.
 
 Verified locally, without a robot:
 
@@ -392,14 +401,10 @@ Not verified:
 * **credential discovery over UDP 9989 / TCP 9990.** The robot refuses TCP 9990
   while it is linked to an account, so this needs an unlinked robot in pairing
   mode. It fails fast and says so;
-* the physical effect of `night-on`/`night-off` (accepted and echoed by the
-  robot, but no visible change in a lit room) and of the avoidance, fall-arrest,
-  patrol and sleep parameters;
-* the effect of `ebo speed set`. The robot echoes `control-speed` back, but two
-  identical turns at level 10 and level 100 rotated the camera by the same
-  amount (26.4 dB against 26.1 dB), and a turn long enough to measure is long
-  enough to saturate that measure. Reading the level back needs `MAVLink`
-  message 226, which this client does not build.
+* the physical effect of the avoidance, fall-arrest, patrol and sleep
+  parameters;
+* how travel varies with `ebo speed set` between 1, where the robot does not
+  move, and 50, where it does.
 
 Run with `RUST_LOG=debug` for the messages this client does not decode, which
 are logged with their payload, or `RUST_LOG=trace` for packet-level logs.
@@ -408,9 +413,8 @@ are logged with their payload, or `RUST_LOG=trace` for packet-level logs.
 
 * **LAN only.** No TUTK master server, relay, NAT traversal, cloud account or
   remote access.
-* One session at a time. Repeated quick reconnections cost video: the session
-  logs in and carries audio and status, but no video until the robot frees its
-  encoder (~45 s).
+* One client at a time in practice: the robot accepts more, but they share its
+  bandwidth.
 * Audio is listen-only: there is no speaker output, so `ebo volume set` writes
   a volume nothing can be heard at. The robot echoes any parameter name back,
   including ones it does not have, so an echo is delivery and not proof.

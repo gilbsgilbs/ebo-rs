@@ -11,6 +11,8 @@ use ebo_rs::tutk::transcode::{reverse_transcode_blob, transcode_blob};
 use tokio::net::UdpSocket;
 
 const RDT_MAGIC: [u8; 4] = [0x5a, 0x97, 0xc2, 0xf1];
+/// The instance id the mock robot announces.
+const ROBOT_ID: u8 = 0x2b;
 
 fn put16(b: &mut [u8], off: usize, v: u16) {
     b[off..off + 2].copy_from_slice(&v.to_le_bytes());
@@ -106,6 +108,9 @@ async fn mock_robot(server: UdpSocket) -> Result<()> {
                         let local_id = rdt[17];
                         let to = client.expect("session address");
                         server
+                            .send_to(&iotc_data(1, &rdt_packet(0x01, 0, ROBOT_ID, b"")), to)
+                            .await?;
+                        server
                             .send_to(&iotc_data(1, &rdt_packet(0x02, 0, local_id, b"status")), to)
                             .await?;
                     }
@@ -114,6 +119,7 @@ async fn mock_robot(server: UdpSocket) -> Result<()> {
                     // sent as 0x46, so the mock must not accept one either.
                     0x02 => {
                         ensure!(payload == b"mav", "unexpected RDT payload");
+                        ensure!(rdt[17] == ROBOT_ID, "data must carry the robot's id");
                         data = true;
                         let to = client.expect("session address");
                         server
@@ -147,13 +153,12 @@ async fn rdt_hello_data_and_ack() {
         "ABC12345",
         Some(Ipv4Addr::LOCALHOST),
         Some(port),
+        None,
     )
     .await
     .expect("mock discovery/session");
     let (sender, _main_rx, rdt_rx) = iotc.split();
-    let mut rdt = RdtChannel::new(sender, rdt_rx);
-
-    rdt.hello().await.expect("hello");
+    let mut rdt = RdtChannel::open(sender, rdt_rx).await.expect("open");
     let payload = tokio::time::timeout(Duration::from_secs(3), rdt.recv(Duration::from_secs(2)))
         .await
         .expect("recv timeout")

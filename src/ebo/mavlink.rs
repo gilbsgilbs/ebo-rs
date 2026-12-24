@@ -136,9 +136,21 @@ pub fn motor_frame(forward: f32, turn: f32) -> Vec<u8> {
     frame(MSG_MOTOR, &payload, CRC_MOTOR)
 }
 
+/// The value of a robot parameter. The robot stores any non-zero number sent
+/// as a switch as 1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ParamValue {
+    Switch(bool),
+    Number(f32),
+}
+
 /// A named parameter write (`group-key = value`), e.g. `display-enable`.
 #[must_use]
-pub fn param_set_frame(group: &str, key: &str, value: f32) -> Vec<u8> {
+pub fn param_set_frame(group: &str, key: &str, value: ParamValue) -> Vec<u8> {
+    let (value, param_type) = match value {
+        ParamValue::Switch(on) => (f32::from(u8::from(on)), 11),
+        ParamValue::Number(number) => (number, 6),
+    };
     let id = format!("{group}-{key}");
     let mut payload = Vec::with_capacity(39);
     payload.extend_from_slice(&value.to_le_bytes());
@@ -148,7 +160,7 @@ pub fn param_set_frame(group: &str, key: &str, value: f32) -> Vec<u8> {
     let n = id.len().min(32);
     pid[..n].copy_from_slice(&id.as_bytes()[..n]);
     payload.extend_from_slice(&pid);
-    payload.push(11); // PARAM_TYPE_REAL32
+    payload.push(param_type);
     frame(MSG_PARAM_SET, &payload, CRC_PARAM_SET)
 }
 
@@ -296,13 +308,27 @@ mod tests {
             "fe11000000ca00000000000080bf000000bf00000000009eb5"
         );
         assert_eq!(
-            hex::encode(param_set_frame("display", "enable", 1.0)),
+            hex::encode(param_set_frame(
+                "display",
+                "enable",
+                ParamValue::Switch(true)
+            )),
             "fe27000000e50000803fff03646973706c61792d656e61626c650000000000000000000000000000000000000b637b"
         );
         assert_eq!(
             hex::encode(command_frame(CMD_DOCK)),
             "fe04000000c8da9cff01579f"
         );
+    }
+
+    #[test]
+    fn numbers_and_switches_differ_in_type() {
+        let param_type = |value| {
+            let frame = param_set_frame("control", "speed", value);
+            frame[frame.len() - 1 - CRC_LEN]
+        };
+        assert_eq!(param_type(ParamValue::Number(1.0)), 6);
+        assert_eq!(param_type(ParamValue::Switch(true)), 11);
     }
 
     #[test]

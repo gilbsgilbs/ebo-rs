@@ -55,18 +55,45 @@ fn make_header(kind: u8, len: u16, seq: u64, local_id: u8) -> Vec<u8> {
     header
 }
 
+/// Greet the robot until it announces its RDT instance id.
+async fn announced_id(sender: &IotcSender, rx: &mut IotcReceiver, local_id: u8) -> Result<u8> {
+    const HELLO_EVERY: Duration = Duration::from_millis(500);
+
+    let hello = make_header(TYPE_HEARTBEAT, 0, 0, local_id);
+    loop {
+        sender.send_plain(CHANNEL_RDT, &hello).await?;
+        while let Ok(packet) = timeout(HELLO_EVERY, rx.recv()).await {
+            if let Some(hdr) = RdtHeader::parse(&packet?)
+                && hdr.kind == TYPE_HEARTBEAT
+            {
+                return Ok(hdr.channel);
+            }
+        }
+    }
+}
+
 impl RdtChannel {
-    #[must_use]
-    pub fn new(sender: IotcSender, rx: IotcReceiver) -> Self {
-        Self {
+    /// Open the channel. The robot discards data that does not carry the
+    /// instance id it announces.
+    ///
+    /// # Errors
+    /// Returns an error if the IOTC channel fails or the robot announces no id.
+    pub async fn open(sender: IotcSender, mut rx: IotcReceiver) -> Result<Self> {
+        const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+        let local_id = 1;
+        let peer_id = timeout(OPEN_TIMEOUT, announced_id(&sender, &mut rx, local_id))
+            .await
+            .context("the robot did not open its control channel")??;
+        Ok(Self {
             sender,
             rx,
             seq: 0,
-            local_id: 1,
-            peer_id: 0x4a,
+            local_id,
+            peer_id,
             sent: 0,
             acked: 0,
-        }
+        })
     }
 
     /// Send a `MAVLink` frame (or any opaque reliable payload).

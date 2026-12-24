@@ -11,6 +11,7 @@
 //! NAT traversal, or cloud account involved.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,10 +26,6 @@ use super::transcode::{reverse_transcode_blob, transcode_blob};
 /// Default TUTK LAN search/listen port.
 pub const LAN_PORT: u16 = 32761;
 
-/// A high port the EBO has been observed to pick at boot. The firmware chooses
-/// a new one on each boot, so this is only a first guess before the scan.
-const OBSERVED_HIGH_PORT: u16 = 47340;
-
 const CMD_DISCO_REQ: u16 = 0x0601;
 const CMD_DISCO_RES: u16 = 0x0602;
 const CMD_SESSION_REQ: u16 = 0x0401;
@@ -36,6 +33,7 @@ const CMD_SESSION_ACK: u16 = 0x0402;
 const CMD_SESSION_RES: u16 = 0x0404;
 const CMD_DATA_TX: u16 = 0x0407;
 const CMD_DATA_RX: u16 = 0x0408;
+const CMD_SESSION_CLOSE: u16 = 0x0417;
 const CMD_KEEPALIVE_REQ: u16 = 0x0427;
 const CMD_KEEPALIVE_RES: u16 = 0x0428;
 
@@ -71,7 +69,8 @@ pub struct IotcReceiver {
 }
 
 impl Iotc {
-    /// Discover a robot and establish a direct LAN IOTC session.
+    /// Discover a robot and establish a direct LAN IOTC session. `last_address`
+    /// is where it answered before, which is tried ahead of a scan.
     ///
     /// # Errors
     /// Returns an error if no robot responds to discovery, or if the session
@@ -81,12 +80,14 @@ impl Iotc {
         auth_key: &str,
         robot_ip: Option<Ipv4Addr>,
         robot_port: Option<u16>,
+        last_address: Option<SocketAddr>,
     ) -> Result<Self> {
         let socket = UdpSocket::bind("0.0.0.0:0").await?;
         socket.set_broadcast(true)?;
 
+        let targets = discovery_targets(robot_ip, robot_port, last_address);
         let (mut remote, sid) =
-            discover_robot(&socket, uid, auth_key, robot_ip, robot_port).await?;
+            discover_robot(&socket, uid, auth_key, robot_ip, robot_port, &targets).await?;
         remote = session_handshake(&socket, uid, sid, remote).await?;
 
         let socket = Arc::new(socket);
@@ -154,6 +155,20 @@ impl IotcSender {
     /// Returns an error if the UDP datagram cannot be sent.
     pub async fn send_plain(&self, channel: u8, payload: &[u8]) -> Result<()> {
         self.send_data_flag(channel, payload, 0).await
+    }
+
+    /// Tell the robot the session is over, so it stops counting this client.
+    ///
+    /// # Errors
+    /// Returns an error if the UDP datagram cannot be sent.
+    pub async fn close(&self) -> Result<()> {
+        /// The robot does not acknowledge a close; the TUTK library sends three.
+        const COPIES: usize = 3;
+        let wire = transcode_blob(&msg_control(CMD_SESSION_CLOSE, &self.sid));
+        for _ in 0..COPIES {
+            self.socket.send_to(&wire, self.remote()).await?;
+        }
+        Ok(())
     }
 
     /// The address this session is currently talking to.
@@ -244,14 +259,14 @@ async fn receive_loop(
         match command {
             CMD_KEEPALIVE_RES => {
                 if data.len() > 24 {
-                    let reply = msg_keepalive(&data[16..24]);
+                    let reply = msg_control(CMD_KEEPALIVE_REQ, &data[16..24]);
                     let wire = transcode_blob(&reply);
                     let _ = sender.socket.send_to(&wire, from).await;
                 }
             }
             CMD_KEEPALIVE_REQ => {
                 let end = 24.min(data.len());
-                let reply = msg_keepalive(&data[16..end]);
+                let reply = msg_control(CMD_KEEPALIVE_REQ, &data[16..end]);
                 let wire = transcode_blob(&reply);
                 let _ = sender.socket.send_to(&wire, from).await;
             }
@@ -285,17 +300,18 @@ async fn discover_robot(
     auth_key: &str,
     robot_ip: Option<Ipv4Addr>,
     robot_port: Option<u16>,
+    targets: &[SocketAddr],
 ) -> Result<(SocketAddr, [u8; 8])> {
     let request_sid = crate::random::bytes::<8>();
-    let targets = discovery_targets(robot_ip, robot_port);
     let packet = transcode_blob(&msg_disco(uid, auth_key, request_sid, 1));
     // TUTK's first discovery accepts an all-zero session id; the robot
     // returns the session id it wants us to use.
     let zero_packet = transcode_blob(&msg_disco(uid, auth_key, [0u8; 8], 1));
 
     // Cheap targets first; twice, so one lost datagram does not cost a scan.
-    for _ in 0..2 {
-        for target in &targets {
+    let attempts = if targets.is_empty() { 0 } else { 2 };
+    for _ in 0..attempts {
+        for target in targets {
             tracing::trace!(target = %target, "IOTC discovery TX");
             socket.send_to(&packet, *target).await?;
             socket.send_to(&zero_packet, *target).await?;
@@ -335,8 +351,7 @@ async fn discover_robot(
 
     bail!(
         "no TUTK discovery response after scanning the high UDP ports of {} host(s). \
-         The robot may be powered off, asleep, on another subnet, or another TUTK \
-         client may hold its single session",
+         The robot may be powered off, still starting, asleep or on another subnet",
         hosts.len()
     )
 }
@@ -451,10 +466,6 @@ fn parse_disco(data: &[u8], uid: &str, probe: [u8; 8]) -> Option<[u8; 8]> {
 }
 
 /// Scan the UDP ports of every host in `hosts` for the robot's IOTC endpoint.
-///
-/// The robot drops probes when they arrive faster than it can read them, so
-/// the scan is paced in small batches and the whole range is tried twice
-/// before giving up.
 async fn scan_high_ports(
     socket: &UdpSocket,
     packet: &[u8],
@@ -462,51 +473,29 @@ async fn scan_high_ports(
     uid: &str,
     probe: [u8; 8],
 ) -> Result<Option<(SocketAddr, [u8; 8])>> {
-    /// Small enough that the robot keeps up. Measured: bursts of 2000 lost
-    /// the reply often enough for roughly a third of scans to find nothing.
-    const BATCH: u16 = 256;
-    const PASSES: u32 = 2;
-    /// The whole dynamic range, likeliest part first: every port the EBO has
-    /// been observed to pick was in 30000..=50000.
-    const RANGES: [(u16, u16); 3] = [(30000, 60999), (1024, 29999), (61000, 65535)];
+    /// Linux's default range for the ports it picks itself.
+    const PORTS: RangeInclusive<u16> = 32768..=60999;
+    /// About 640 probes a second for each host. From 1500 on, a small access point
+    /// loses the robot's reply and cuts off its other clients.
+    const BATCH: usize = 64;
+    const GAP: Duration = Duration::from_millis(100);
 
-    for pass in 1..=PASSES {
-        for (start, end) in RANGES {
-            tracing::debug!(
-                pass,
-                hosts = hosts.len(),
-                start,
-                end,
-                "scanning UDP ports for the robot's IOTC endpoint"
-            );
-            let mut port = start;
-            loop {
-                let batch_end = port.saturating_add(BATCH - 1).min(end);
-                for candidate in port..=batch_end {
-                    for host in hosts {
-                        let _ = socket
-                            .send_to(packet, SocketAddr::new(IpAddr::V4(*host), candidate))
-                            .await;
-                    }
-                }
-                if let Some(found) =
-                    drain_disco_reply(socket, uid, probe, Duration::from_millis(5)).await?
-                {
-                    return Ok(Some(found));
-                }
-                if batch_end == end {
-                    break;
-                }
-                port = batch_end + 1;
-            }
-            if let Some(found) =
-                drain_disco_reply(socket, uid, probe, Duration::from_secs(1)).await?
-            {
-                return Ok(Some(found));
-            }
+    let ports: Vec<u16> = PORTS.collect();
+    tracing::info!(
+        hosts = hosts.len(),
+        "searching for the robot's port, which takes up to 45 seconds"
+    );
+    for batch in ports.chunks(BATCH) {
+        for (port, host) in batch.iter().flat_map(|p| hosts.iter().map(move |h| (p, h))) {
+            let _ = socket
+                .send_to(packet, SocketAddr::from((*host, *port)))
+                .await;
+        }
+        if let Some(found) = drain_disco_reply(socket, uid, probe, GAP).await? {
+            return Ok(Some(found));
         }
     }
-    Ok(None)
+    drain_disco_reply(socket, uid, probe, Duration::from_secs(1)).await
 }
 
 async fn drain_disco_reply(
@@ -628,24 +617,23 @@ fn neighbours() -> Vec<Ipv4Addr> {
     ips
 }
 
-fn discovery_targets(robot_ip: Option<Ipv4Addr>, robot_port: Option<u16>) -> Vec<SocketAddr> {
+fn discovery_targets(
+    robot_ip: Option<Ipv4Addr>,
+    robot_port: Option<u16>,
+    last_address: Option<SocketAddr>,
+) -> Vec<SocketAddr> {
     if let Some(ip) = robot_ip {
-        if let Some(port) = robot_port {
-            return vec![SocketAddr::new(IpAddr::V4(ip), port)];
-        }
-        // The EBO's TUTK data/session endpoint answers on a high port chosen at
-        // boot; try the observed one and the classic discovery port before the
-        // scan takes over.
-        return vec![
-            SocketAddr::new(IpAddr::V4(ip), OBSERVED_HIGH_PORT),
-            SocketAddr::new(IpAddr::V4(ip), LAN_PORT),
-        ];
+        return match robot_port {
+            Some(port) => vec![SocketAddr::from((ip, port))],
+            None => last_address.into_iter().filter(|a| a.ip() == ip).collect(),
+        };
     }
 
     // The EBO does not answer LAN_PORT; this only finds a TUTK device that
     // does. The directed broadcast comes from the interface list rather than a
     // route lookup, so it works with no default route.
-    let mut targets = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), LAN_PORT)];
+    let mut targets = vec![SocketAddr::from((Ipv4Addr::BROADCAST, LAN_PORT))];
+    targets.extend(last_address);
     targets.extend(
         broadcast_addresses()
             .into_iter()
@@ -743,15 +731,16 @@ fn msg_tx_data(
     b
 }
 
-/// IOTC keepalive response (`0x0428`), echoing the server's 8-byte payload.
-fn msg_keepalive(incoming: &[u8]) -> Vec<u8> {
+/// IOTC control packet with an 8-byte body: the echoed payload for a
+/// keepalive, the session id for a close.
+fn msg_control(cmd: u16, body: &[u8]) -> Vec<u8> {
     let mut b = vec![0u8; 24];
     b[..4].copy_from_slice(&[0x04, 0x02, 0x1e, 0x0a]);
     put16(&mut b, 4, 8);
-    put16(&mut b, 8, CMD_KEEPALIVE_REQ);
+    put16(&mut b, 8, cmd);
     put16(&mut b, 10, 0x0021);
-    let n = incoming.len().min(8);
-    b[16..16 + n].copy_from_slice(&incoming[..n]);
+    let n = body.len().min(8);
+    b[16..16 + n].copy_from_slice(&body[..n]);
     b
 }
 
@@ -784,5 +773,14 @@ mod tests {
         assert_eq!(p[14], 0);
         assert_eq!(&p[20..28], &[9; 8]);
         assert_eq!(&p[28..], &[0xaa, 0xbb]);
+    }
+
+    /// The bytes `IOTC_Session_Close` builds for a direct LAN session.
+    #[test]
+    fn close_packet_matches_the_tutk_library() {
+        assert_eq!(
+            hex::encode(msg_control(CMD_SESSION_CLOSE, &[1, 2, 3, 4, 5, 6, 7, 8])),
+            "04021e0a0800000017042100000000000102030405060708"
+        );
     }
 }

@@ -1,5 +1,7 @@
 //! High-level EBO robot: media, control and status in one event loop.
 
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -7,7 +9,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval};
 
 use crate::config::Config;
-use crate::ebo::mavlink;
+use crate::ebo::mavlink::{self, ParamValue};
 use crate::tutk::av::{AvEvent, AvSession, Media};
 use crate::tutk::iotc::Iotc;
 use crate::tutk::rdt::RdtChannel;
@@ -54,11 +56,14 @@ pub enum Command {
     SetParam {
         group: String,
         key: String,
-        value: f32,
+        value: ParamValue,
     },
     /// Start or stop the robot's audio feed. Reports no `CommandDone`: an AV
     /// `IOCtrl` is not acknowledged.
     Audio(bool),
+    /// Start or stop the robot's video feed, keeping the session. Reports no
+    /// `CommandDone`, like [`Command::Audio`].
+    Video(bool),
     /// Ask the event loop to stop.
     Quit,
 }
@@ -127,21 +132,23 @@ impl Action {
         Self::ALL.map(Self::name)
     }
 
-    fn param(self) -> Option<(&'static str, &'static str, f32)> {
+    fn param(self) -> Option<(&'static str, &'static str, ParamValue)> {
+        use ParamValue::{Number, Switch};
+
         Some(match self {
-            Self::EyesOn => ("display", "enable", 1.0),
-            Self::EyesOff => ("display", "enable", 0.0),
+            Self::EyesOn => ("display", "enable", Switch(true)),
+            Self::EyesOff => ("display", "enable", Switch(false)),
             // video-night_vision is 0 auto, 1 day, 2 night.
-            Self::NightOn => ("video", "night_vision", 2.0),
-            Self::NightOff => ("video", "night_vision", 1.0),
-            Self::AvoidOn => ("control", "auto_avoidance", 1.0),
-            Self::AvoidOff => ("control", "auto_avoidance", 0.0),
-            Self::FallOn => ("control", "fallarrest", 1.0),
-            Self::FallOff => ("control", "fallarrest", 0.0),
-            Self::PatrolOn => ("security_patrol", "enable", 1.0),
-            Self::PatrolOff => ("security_patrol", "enable", 0.0),
-            Self::Sleep => ("power", "sleep", 1.0),
-            Self::Wake => ("power", "sleep", 0.0),
+            Self::NightOn => ("video", "night_vision", Number(2.0)),
+            Self::NightOff => ("video", "night_vision", Number(1.0)),
+            Self::AvoidOn => ("control", "auto_avoidance", Switch(true)),
+            Self::AvoidOff => ("control", "auto_avoidance", Switch(false)),
+            Self::FallOn => ("control", "fallarrest", Switch(true)),
+            Self::FallOff => ("control", "fallarrest", Switch(false)),
+            Self::PatrolOn => ("security_patrol", "enable", Switch(true)),
+            Self::PatrolOff => ("security_patrol", "enable", Switch(false)),
+            Self::Sleep => ("power", "sleep", Switch(true)),
+            Self::Wake => ("power", "sleep", Switch(false)),
             Self::Dock | Self::Undock => return None,
         })
     }
@@ -229,6 +236,19 @@ fn driving(pending: Option<&Pending>) -> bool {
     matches!(pending, Some(Pending::Motion { .. }))
 }
 
+/// The file that remembers where a robot last answered. Its port only changes
+/// when it reboots, and finding it again takes a scan.
+fn address_file(uid: &str) -> Option<PathBuf> {
+    Some(dirs::cache_dir()?.join("ebo").join(uid))
+}
+
+fn save_address(path: &Path, address: SocketAddr) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, address.to_string())
+}
+
 /// A connected robot.
 pub struct Robot {
     av: AvSession,
@@ -250,10 +270,25 @@ impl Robot {
     /// Returns an error if the IOTC, AV, or RDT setup fails, or if the
     /// configuration is invalid.
     pub async fn connect(cfg: &Config) -> Result<(Self, mpsc::Sender<Command>)> {
-        let iotc = Iotc::connect(&cfg.uid, &cfg.auth_key, cfg.robot_ip, cfg.robot_port)
-            .await
-            .context("IOTC connect")?;
+        let address_file = address_file(&cfg.uid);
+        let last_address = address_file
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok()?.parse().ok());
+        let iotc = Iotc::connect(
+            &cfg.uid,
+            &cfg.auth_key,
+            cfg.robot_ip,
+            cfg.robot_port,
+            last_address,
+        )
+        .await
+        .context("IOTC connect")?;
         tracing::info!("robot media address: {}", iotc.remote_addr());
+        if let Some(path) = address_file
+            && let Err(error) = save_address(&path, iotc.remote_addr())
+        {
+            tracing::debug!(%error, "cannot remember the robot's address");
+        }
         let (sender, main_rx, rdt_rx) = iotc.split();
 
         crate::tutk::av::send_client_hello_probe(&sender)
@@ -273,8 +308,7 @@ impl Robot {
         .await
         .context("AV login/stream start")?;
 
-        let mut rdt = RdtChannel::new(sender, rdt_rx);
-        rdt.hello().await.context("RDT hello")?;
+        let rdt = RdtChannel::open(sender, rdt_rx).await?;
 
         let mut tick = interval(TICK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -350,9 +384,8 @@ impl Robot {
     /// Stop the streams and release the robot's session, stopping the motors
     /// only if this client was driving.
     ///
-    /// Call this before dropping the robot: it serves one session at a time and
-    /// does not notice a client that just stops talking, so stale sessions cost
-    /// the next run its video.
+    /// Call this before dropping the robot: it keeps serving a session that was
+    /// not closed for about a minute, at the expense of the next one.
     ///
     /// # Errors
     /// Returns an error if the shutdown packets cannot be sent.
@@ -376,6 +409,7 @@ impl Robot {
             self.last_rdt_keepalive = now;
             self.rdt.hello().await?;
         }
+        self.av.ack_received().await?;
         self.av.resend_start_if_no_video().await?;
         self.warn_if_control_is_ignored();
         self.step_pending(now).await
@@ -470,6 +504,10 @@ impl Robot {
             Command::RawMavlink(bytes) => self.rdt.send(&bytes).await?,
             Command::Audio(on) => {
                 self.av.audio(on).await?;
+                return Ok(None);
+            }
+            Command::Video(on) => {
+                self.av.video(on).await?;
                 return Ok(None);
             }
             Command::SetParam { group, key, value } => {
