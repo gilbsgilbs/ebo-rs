@@ -1,0 +1,201 @@
+# Home Assistant
+
+`custom_components/ebo` adds the robot to Home Assistant: live video with a
+joystick, its battery, its settings, and actions for automations. The component
+runs `ebo stream` as a child process and talks to it over stdin, stdout and
+stderr. The `ebo` executable reaches Home Assistant as a Python wheel, which
+Home Assistant installs because the component's `manifest.json` names it.
+
+Tested with the Home Assistant 2026.12.3 container on x86-64, with `/config` as
+the configuration directory.
+
+## Install
+
+1. From the root of the repository, build the wheel into the component. The
+   container is there because Home Assistant's image is Alpine, whose C library is
+   musl:
+
+   ```bash
+   docker run --rm -v "$PWD":/src -w /src rust:alpine sh -c \
+     'apk add -q musl-dev maturin &&
+      maturin build --release --locked --compatibility musllinux_1_2 \
+        --target-dir /tmp/target --out home-assistant/custom_components/ebo'
+   ```
+
+2. Select H.264, which every browser plays. The robot remembers it:
+
+   ```bash
+   ebo codec set h264
+   ```
+
+3. Copy the `custom_components/ebo` folder of this directory to
+   `/config/custom_components/ebo`, and `ebo.toml` to `/config/ebo.toml`. The
+   [user guide](../docs/user-guide.md) explains how to get that file. Set
+   `robot_ip` in it to the address Home Assistant reaches the robot at.
+
+4. Restart Home Assistant, then add **Enabot EBO SE** under *Settings > Devices
+   & services*. The form asks for the path of `ebo.toml`.
+
+To update, build the wheel again, copy the folder again and restart.
+
+On another architecture, change the wheel's name in `manifest.json` to the one
+the build prints. If `/config` is not the configuration directory, change the
+path there too.
+
+## Entities
+
+If you give the robot an area while adding it, Home Assistant puts the area in
+front of these names, as in `camera.living_room_ebo`. Adapt the examples below.
+
+| Entity | What it does |
+|--------|--------------|
+| `camera.ebo` | Video without sound, and still images |
+| `sensor.ebo_battery` | Battery percentage |
+| `binary_sensor.ebo_charging` | On while the robot charges, and so while it is docked |
+| `button.ebo_dock`, `button.ebo_undock` | Send the robot to its dock, or push it off |
+| `button.ebo_forward`, `_backward`, `_left`, `_right` | One short movement |
+| `button.ebo_stop` | Stop at once |
+| `switch.ebo_eyes`, `switch.ebo_night_vision`, `switch.ebo_obstacle_avoidance`, `switch.ebo_fall_protection` | The robot's settings |
+
+A switch shows the value the robot last echoed, so it is unknown until its
+first use after a restart. [protocol.md](../docs/protocol.md) says which settings
+have an observed effect.
+
+## Control
+
+### The joystick
+
+The integration comes with a dashboard card: the live video with a joystick over
+it. Add the **EBO** card from the card picker, or in YAML:
+
+```yaml
+type: custom:ebo-card
+entity: camera.ebo
+```
+
+Drag the knob to drive. The distance from the centre sets the speed. With the
+joystick focused, the arrow keys work too. The robot stops when the knob is
+released, and by itself after 0.4 seconds if the browser goes silent.
+
+After installing or updating, reload every open page, and close the companion app
+completely. Restarting Home Assistant does not reload them, and until then they
+show *Configuration error* in place of the card.
+
+### The `ebo.move` action
+
+| Field | Range | Default |
+|-------|-------|---------|
+| `forward` | -1 (back) to 1 (forward) | 0 |
+| `turn` | -1 (left) to 1 (right) | 0 |
+| `duration` | 50 to 5000 ms | 400 |
+
+```yaml
+action: ebo.move
+target:
+  entity_id: camera.ebo
+data:
+  forward: 0.5
+  turn: 0.2
+  duration: 1000
+```
+
+The robot scales every movement by its own speed level, which `ebo speed set`
+writes. If it takes commands without moving, raise that level.
+
+A new movement replaces the one in progress. The robot acknowledges a command
+when it accepts it, not when it completes it. Any movement cancels the docking
+routine, `button.ebo_stop` included.
+
+### In an automation
+
+`button.ebo_dock` returns at once and docking takes from 15 seconds to two
+minutes, so wait for the charging sensor:
+
+```yaml
+alias: Dock the robot at night
+triggers:
+  - trigger: time
+    at: "22:00:00"
+conditions:
+  - condition: state
+    entity_id: binary_sensor.ebo_charging
+    state: "off"
+actions:
+  - action: button.press
+    target:
+      entity_id: button.ebo_dock
+  - wait_for_trigger:
+      - trigger: state
+        entity_id: binary_sensor.ebo_charging
+        to: "on"
+    timeout: "00:02:00"
+    continue_on_timeout: false
+```
+
+## Live video
+
+Home Assistant plays the camera over HLS out of the box, a few seconds behind.
+Driving by sight needs WebRTC, and that needs a go2rtc the browser can reach.
+The one inside the Home Assistant container only advertises addresses that
+browsers outside the host cannot use.
+
+Run go2rtc in the network namespace of Home Assistant, publish its WebRTC port,
+and advertise the host's LAN address, here `192.168.1.10`:
+
+```yaml
+services:
+  homeassistant:
+    ports:
+      - 18555:18555
+      - 18555:18555/udp
+
+  go2rtc:
+    image: alexxit/go2rtc
+    restart: unless-stopped
+    network_mode: "service:homeassistant"
+    command:
+      - go2rtc
+      - -config
+      - /config/go2rtc.yaml
+      - -config
+      - "{api: {listen: '127.0.0.1:1984'}, rtsp: {listen: '127.0.0.1:8554'}, webrtc: {listen: ':18555', candidates: ['192.168.1.10:18555']}}"
+```
+
+Then tell Home Assistant to use it, in `configuration.yaml`:
+
+```yaml
+go2rtc:
+  url: http://127.0.0.1:1984
+```
+
+The shared namespace is required: the component serves its video on `127.0.0.1`
+only. go2rtc saves its streams to `/config/go2rtc.yaml`, so that file must stay
+writable. Outside the LAN, the player falls back to HLS.
+
+## Session and privacy
+
+The component keeps one session open, so the battery stays current and commands
+run at once. The camera only films while someone watches, and stops 15 seconds
+after the last viewer leaves. The microphone stays off.
+
+The robot accepts a second client, but the two share its bandwidth. Disable the
+integration entry before a long session with `ebo` or the ROLA app.
+
+If the robot disappears, its entities become unavailable and the component keeps
+trying to reconnect. After a reboot of the robot, this can take a minute.
+
+## Troubleshooting
+
+Log what `ebo` prints and what the component sends:
+
+```yaml
+logger:
+  logs:
+    custom_components.ebo: debug
+```
+
+`ebo` is also available inside the container, with the same configuration:
+
+```bash
+docker compose exec homeassistant ebo --config /config/ebo.toml status
+```

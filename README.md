@@ -211,6 +211,12 @@ ebo stream --quiet | ffmpeg -f hevc -i - -c copy -f rtsp rtsp://127.0.0.1:8554/e
 Audio (listen-only, G.711) is discarded unless `--audio-out FILE` is given,
 which writes `[codec:u8][flags:u8][len:u16 LE][payload]` records.
 
+## Home Assistant
+
+`home-assistant/` holds a Home Assistant integration built on `ebo stream`:
+camera, live video, battery, settings, driving and docking. See
+[home-assistant/README.md](home-assistant/README.md).
+
 ## Using it as a library
 
 The `ebo` binary is a thin wrapper around the crate, which is the intended
@@ -380,7 +386,11 @@ Verified on hardware:
   in each of four back-to-back sessions. Without the close packet it reads 1,
   2, 3 and 4;
 * discovery under repetition: six consecutive runs 15 s apart all found the
-  robot, in 3-11 s.
+  robot, in 3-11 s;
+* the Home Assistant component, in the 2026.12.3 container behind Docker's
+  address translation: setup, battery, stills, HLS, WebRTC in Chromium at 30
+  fps, turning, undocking, docking, settings, and recovery from a killed process
+  and a silent robot.
 
 Verified locally, without a robot:
 

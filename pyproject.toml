@@ -1,0 +1,11 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "ebo-rs"
+dynamic = ["version", "description", "license"]
+requires-python = ">=3.13"
+
+[tool.maturin]
+bindings = "bin"

@@ -1,0 +1,28 @@
+move:
+  target:
+    entity:
+      integration: ebo
+      domain: camera
+  fields:
+    forward:
+      default: 0
+      selector:
+        number:
+          min: -1
+          max: 1
+          step: 0.1
+    turn:
+      default: 0
+      selector:
+        number:
+          min: -1
+          max: 1
+          step: 0.1
+    duration:
+      default: 400
+      selector:
+        number:
+          min: 50
+          max: 5000
+          step: 50
+          unit_of_measurement: ms

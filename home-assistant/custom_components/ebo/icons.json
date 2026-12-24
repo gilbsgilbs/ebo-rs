@@ -1,0 +1,22 @@
+{
+  "entity": {
+    "button": {
+      "dock": { "default": "mdi:home-import-outline" },
+      "undock": { "default": "mdi:home-export-outline" },
+      "forward": { "default": "mdi:arrow-up-bold" },
+      "backward": { "default": "mdi:arrow-down-bold" },
+      "left": { "default": "mdi:arrow-left-bold" },
+      "right": { "default": "mdi:arrow-right-bold" },
+      "stop": { "default": "mdi:stop" }
+    },
+    "switch": {
+      "eyes": { "default": "mdi:eye" },
+      "night": { "default": "mdi:weather-night" },
+      "avoid": { "default": "mdi:shield-alert" },
+      "fall": { "default": "mdi:stairs" }
+    }
+  },
+  "services": {
+    "move": { "service": "mdi:gamepad-variant" }
+  }
+}

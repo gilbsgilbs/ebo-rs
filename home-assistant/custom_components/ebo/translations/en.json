@@ -1,0 +1,45 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "description": "The ebo.toml that holds the robot's credentials and address.",
+        "data": { "config_file": "Configuration file" }
+      }
+    },
+    "error": {
+      "cannot_read": "Home Assistant cannot read this file.",
+      "invalid_file": "This is not an ebo.toml with a uid."
+    },
+    "abort": {
+      "already_configured": "This robot is already set up."
+    }
+  },
+  "entity": {
+    "button": {
+      "dock": { "name": "Dock" },
+      "undock": { "name": "Undock" },
+      "forward": { "name": "Forward" },
+      "backward": { "name": "Backward" },
+      "left": { "name": "Left" },
+      "right": { "name": "Right" },
+      "stop": { "name": "Stop" }
+    },
+    "switch": {
+      "eyes": { "name": "Eyes" },
+      "night": { "name": "Night vision" },
+      "avoid": { "name": "Obstacle avoidance" },
+      "fall": { "name": "Fall protection" }
+    }
+  },
+  "services": {
+    "move": {
+      "name": "Move",
+      "description": "Drives the robot for a short time.",
+      "fields": {
+        "forward": { "name": "Forward", "description": "Speed from -1 (back) to 1 (forward)." },
+        "turn": { "name": "Turn", "description": "Speed from -1 (left) to 1 (right)." },
+        "duration": { "name": "Duration", "description": "How long to drive." }
+      }
+    }
+  }
+}
