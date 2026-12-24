@@ -6,6 +6,7 @@
 //! CRC extras match the ROLA app.
 
 /// Message ids used by the EBO's dialect.
+pub const MSG_CHANGE_WIFI: u8 = 14;
 pub const MSG_UID_REQUEST: u8 = 16;
 pub const MSG_UID_REPORT: u32 = 17;
 pub const MSG_COMMAND: u8 = 200;
@@ -16,6 +17,7 @@ pub const MSG_PARAM_SET: u8 = 229;
 pub const MSG_PARAM_VALUE: u32 = 228;
 
 /// CRC extras, one per message, as defined by the dialect.
+const CRC_CHANGE_WIFI: u8 = 140;
 const CRC_UID_REQUEST: u8 = 37;
 const CRC_COMMAND: u8 = 196;
 const CRC_MOTOR: u8 = 211;
@@ -174,6 +176,12 @@ pub fn command_frame(command: u16) -> Vec<u8> {
     frame(MSG_COMMAND, &payload, CRC_COMMAND)
 }
 
+/// Make the robot scan the QR code of another Wi-Fi network.
+#[must_use]
+pub fn change_wifi_frame() -> Vec<u8> {
+    frame(MSG_CHANGE_WIFI, &[0], CRC_CHANGE_WIFI)
+}
+
 /// A `UID_REQUEST` (message 16) carrying the numeric Enabot user id.
 #[must_use]
 pub fn uid_request_frame(user_id: &str) -> Vec<u8> {
@@ -319,6 +327,7 @@ mod tests {
             hex::encode(command_frame(CMD_DOCK)),
             "fe04000000c8da9cff01579f"
         );
+        assert_eq!(hex::encode(change_wifi_frame()), "fe010000000e0025b2");
     }
 
     #[test]

@@ -1,18 +1,23 @@
 //! `ebo` — a standalone Enabot EBO SE controller.
 
+use std::io::BufWriter;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand, ValueEnum};
+use image::{ImageFormat, Luma};
+use qrcode::QrCode;
+use qrcode::render::unicode::Dense1x2;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-use ebo_rs::config::Config;
+use ebo_rs::config::{Config, create_private};
 use ebo_rs::ebo::discover;
-use ebo_rs::ebo::mavlink::{ParamValue, Status};
+use ebo_rs::ebo::mavlink::{self, ParamValue, Status};
 use ebo_rs::robot::{Action, Command, Event, Robot};
 use ebo_rs::tutk::av::{
     Encoding, IOTYPE_ENCODING_GET, IOTYPE_ENCODING_GET_REPLY, IOTYPE_ENCODING_SET,
@@ -101,6 +106,16 @@ enum Cmd {
         /// Stop the robot's audio feed as soon as the session is up.
         #[arg(long)]
         no_audio: bool,
+    },
+
+    /// Move the robot to another Wi-Fi network, with a QR code it scans.
+    Wifi {
+        /// Name of the network.
+        ssid: String,
+        /// Write the code to this PNG file, to show it on a phone. It holds the
+        /// password.
+        #[arg(long)]
+        png: Option<PathBuf>,
     },
 
     /// Send a raw `MAVLink` frame (hex) over the `RDT` control channel.
@@ -394,6 +409,36 @@ struct StreamCommandLine {
     command: StreamCmd,
 }
 
+/// The QR code that gives a paired robot another Wi-Fi network.
+fn wifi_code(ssid: &str, password: &str) -> Result<QrCode> {
+    QrCode::new(format!(
+        "s={}&p={}&m=1",
+        BASE64_STANDARD.encode(ssid),
+        BASE64_STANDARD.encode(password)
+    ))
+    .map_err(anyhow::Error::msg)
+}
+
+/// Draw a code black on white, whatever the terminal's colours.
+fn terminal_code(code: &QrCode) -> String {
+    let lines: Vec<String> = code
+        .render::<Dense1x2>()
+        .build()
+        .lines()
+        .map(|line| format!("\x1b[30;107m{line}\x1b[0m"))
+        .collect();
+    lines.join("\n")
+}
+
+fn write_png(code: &QrCode, path: &Path) -> Result<()> {
+    let file = create_private(path).with_context(|| format!("write {}", path.display()))?;
+    code.render::<Luma<u8>>()
+        .min_dimensions(800, 800)
+        .build()
+        .write_to(&mut BufWriter::new(file), ImageFormat::Png)?;
+    Ok(())
+}
+
 /// Turn a parsed command into the task to run once connected.
 fn task_from(command: Cmd) -> Result<Task> {
     Ok(match command {
@@ -423,6 +468,20 @@ fn task_from(command: Cmd) -> Result<Task> {
             value: level,
         },
         Cmd::Action { action } => Task::Run(Command::Action(action)),
+        Cmd::Wifi { ssid, png } => {
+            let password = rpassword::prompt_password("Wi-Fi password: ")?;
+            let code = wifi_code(&ssid, &password)?;
+            if let Some(path) = png {
+                write_png(&code, &path)?;
+                println!("Wrote {}", path.display());
+            } else {
+                println!("{}", terminal_code(&code));
+            }
+            println!("Press Enter to make the robot scan it. It leaves its current network.");
+            std::io::stdin().read_line(&mut String::new())?;
+            println!("Once both its lights are on, hold the code about 15 cm from the camera.");
+            Task::Run(Command::RawMavlink(mavlink::change_wifi_frame()))
+        }
         Cmd::Stream {
             audio_out,
             quiet,

@@ -1,0 +1,207 @@
+# User guide
+
+`ebo` controls an Enabot EBO SE over the local network. It needs the robot's
+credentials once, and no app, account or internet access afterwards.
+
+## Install
+
+```bash
+cargo build --release
+# binary: target/release/ebo
+```
+
+Rust 1.88 or newer. No system libraries are required. `ebo snapshot --jpeg`
+needs `ffmpeg`.
+
+## Set up a new robot
+
+**This is the one step that still needs the vendor.** The only pairing known to
+work goes through the ROLA app and an Enabot account, because the app gets the
+pairing key of an EBO SE from Enabot's server. Pairing one locally is untested.
+
+`ebo` then needs three values, which the app hands to its TUTK libraries every
+time it connects:
+
+| Setting | Where the app passes it |
+|---------|-------------------------|
+| `uid` | The first argument of `IOTC_Connect_ByUIDEx`, 20 characters |
+| `identity` | The account in the configuration of `avClientStartEx`, a UUID |
+| `token` | The password in the same configuration |
+
+They can be read with [Frida](https://frida.re) on a rooted phone, while the app
+opens the robot's live view. They survive a reboot and a change of Wi-Fi network.
+Pairing the robot again may change them.
+
+`ebo discover` asks the robot for the same values over the local network. The app
+only uses that service for the EBO S and the EBO Pro. On an EBO SE it is untested:
+a paired robot refuses the connection, and nobody has tried one after a reset.
+
+```bash
+ebo discover --user-id 350956 --save ebo.toml
+```
+
+`--user-id` is the numeric id of the Enabot account. The generated file is
+readable by its owner only, and `--save` needs `--force` to replace an existing
+one.
+
+## Configure
+
+```bash
+cp ebo.toml.example ebo.toml
+$EDITOR ebo.toml
+```
+
+`ebo.toml` in the current directory is loaded automatically, and `--config PATH`
+selects another file. It is the only source of settings, overridden only by the
+command-line flags that expose a value.
+
+| Setting | Effect when missing or wrong |
+|---------|------------------------------|
+| `uid`, `token`, `identity` | Required. Missing values cause a startup error; nothing works. |
+| `auth_key` | Uses the built-in static string from the ROLA app; no feature is lost. A wrong override prevents discovery and session setup. |
+| `robot_ip` | Every LAN neighbour is searched instead. Required from another subnet. |
+| `robot_port` | The port is found by scanning. Pinning it is discouraged: the EBO picks a new port on every boot, so the value goes stale and the client then reports it rather than searching. |
+| `start_token` | The `0x9930` message is skipped. Recommended; on firmware requiring that message, video/audio may not start while status and control work. |
+| `user_id` | `ebo discover` requires it, via this setting or `--user-id`. |
+| `speed` | `ebo move` drives at full amplitude unless `--speed` is given. |
+
+### Optional `0x9930` authorization
+
+Some firmware requires an authorization message with a token from Enabot's
+server, set as `start_token`. **It expires**, and there is no local way to
+refresh it. The firmware validated here streams without it, so leave it unset
+unless video does not start.
+
+## Change the Wi-Fi network
+
+A paired robot joins another network by reading a QR code with its camera. It
+keeps its credentials, and only its address changes. Do this next to the robot,
+while it is still on its current network.
+
+```bash
+ebo wifi "My network" --png code.png
+```
+
+1. Type the Wi-Fi password. It is not shown.
+2. Send `code.png` to a phone and open it full screen. The file contains the
+   password, so delete both copies afterwards. Without `--png`, the terminal
+   shows the code.
+3. Press Enter. The robot leaves its network and starts scanning: its Wi-Fi
+   indicator and its heart light are both on.
+4. Hold the code about 15 cm from the camera until the robot reacts.
+5. Set `robot_ip` in `ebo.toml` to the new address and run `ebo status`.
+
+According to the app, the EBO SE supports 2.4 GHz and 5 GHz. If the robot joins
+neither network, hold its reset button for five seconds and pair it again with
+the app. Pairing may change the credentials.
+
+### A network without internet access
+
+The robot works without internet access. When it starts, it first tries to reach
+Enabot's server in four rounds of DNS lookups, and only then opens the local
+service that `ebo` uses. A firewall that drops the lookups makes this last about
+four minutes. One that rejects them makes it last seconds.
+
+`ebo` needs one open path, from its host to the robot over UDP on every port,
+since the robot picks its port at boot. Replies come back on the same flow, so
+the robot needs no permission to open connections, and address translation in
+between works. `ebo` only searches its own subnet, so `robot_ip` is required
+from another one.
+
+## Usage
+
+```bash
+# Connection + battery check
+ebo status
+
+# Drive
+ebo move forward --speed 0.5 --duration-ms 600
+ebo speed set 60                     # the robot's stored level, 0 to 100
+ebo volume set 40                    # speaker volume, 0 to 100
+ebo move left
+ebo move stop
+
+# Actions (ebo action --help lists them all)
+ebo action dock
+ebo action undock
+ebo action eyes-on
+ebo action night-off
+ebo action patrol-on
+ebo action sleep
+
+# Raw MAVLink (hex) over RDT, see protocol.md
+ebo raw-mavlink fe04000000c8ad9cff0178ba
+
+# AV IOCtrl: send one and print the reply, or watch what the robot sends
+ebo ioctl 0x990c
+ebo ioctl --listen 30
+
+# One still image, and the video quality the robot sends
+ebo snapshot --out shot.h265 --jpeg
+ebo quality get
+ebo quality set low
+
+# Which encoder the robot uses. The robot keeps this across sessions
+ebo codec get
+ebo codec set h264
+
+# Throughput, frame rate, loss and the encoded picture size
+ebo stats --seconds 15
+
+# Video: raw Annex-B on stdout, commands on stdin
+ebo stream > /tmp/ebo.h265
+```
+
+`ebo stream` accepts these stdin commands while running:
+
+```
+move <forward> <turn> [milliseconds]   # both axes in -1..=1, negatives allowed
+action <name>
+audio on|off                           # start or stop the robot's microphone feed
+video on|off                           # start or stop the camera, keeping the session
+raw <hex>                              # a MAVLink frame, for probing
+stop
+quit
+```
+
+Out-of-range speeds and unknown action names are rejected with the list of
+valid values rather than silently clamped. `ebo status` exits non-zero if the
+robot connects but reports no status, and a command the robot never
+acknowledges is an error rather than a silent no-op.
+
+Run one client at a time. The robot accepts more, but they share its bandwidth:
+a second client lost 81% of its frames while the first one streamed.
+Reconnecting costs nothing, since `ebo` closes its session on exit. A client
+that is killed leaves its session open, and the robot keeps serving it for about
+a minute at the expense of the next one.
+
+The robot picks a new UDP port at every boot. `ebo` remembers the last one in the
+user's cache directory, so connecting takes two to four seconds. After a reboot of
+the robot it searches for the port, which takes up to 45 seconds. The search is
+slow on purpose, because a fast one cuts off the other devices of a small access
+point. Without `robot_ip`, it searches every live host of the local subnet.
+
+Pipe the raw stream to any HEVC-aware consumer:
+
+```bash
+ebo stream --quiet | ffmpeg -f hevc -i - -c copy -f rtsp rtsp://127.0.0.1:8554/ebo
+```
+
+Audio (listen-only, G.711) is discarded unless `--audio-out FILE` is given,
+which writes `[codec:u8][flags:u8][len:u16 LE][payload]` records.
+
+## Limitations
+
+* **LAN only.** No relay, NAT traversal, cloud account or remote access.
+* One client at a time in practice: the robot accepts more, but they share its
+  bandwidth.
+* Audio is listen-only. There is no speaker output, so `ebo volume set` writes a
+  volume nothing can be heard at.
+* No Wi-Fi signal, and no obstacle telemetry, so "drive until something is in the
+  way" cannot be built. The robot's own `control-auto_avoidance` setting is the
+  only stopping mechanism, and its effect is unverified.
+* Patrol is only an on/off setting. Schedules exist in the protocol but not in
+  this client.
+
+[protocol.md](protocol.md) lists what the robot understands beyond this client,
+and how to send it.

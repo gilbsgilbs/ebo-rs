@@ -74,6 +74,28 @@ impl Default for Config {
     }
 }
 
+/// Create or truncate a file that only its owner can read.
+///
+/// # Errors
+/// Returns an error if the file cannot be opened or its mode cannot be set.
+pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    // An existing file keeps its old mode, so set it explicitly.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 impl Config {
     /// Load and validate the configuration.
     ///
@@ -196,24 +218,9 @@ impl Config {
             );
         }
         let text = toml::to_string_pretty(self)?;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let write = |options: &std::fs::OpenOptions| -> std::io::Result<()> {
-            options.open(path)?.write_all(text.as_bytes())
-        };
-        write(&options).with_context(|| format!("write {}", path.display()))?;
-        // An existing file keeps its old mode, so set it explicitly.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("set permissions on {}", path.display()))?;
-        }
+        create_private(path)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .with_context(|| format!("write {}", path.display()))?;
         Ok(())
     }
 }

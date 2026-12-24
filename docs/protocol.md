@@ -1,0 +1,293 @@
+# The EBO SE protocol
+
+Everything known about how the robot communicates on the local network, including
+what `ebo` does not use. It comes from a real EBO SE on firmware v1.7.7 and from
+the ROLA app 2.2.1.
+
+Each item carries its evidence:
+
+* **V**: verified on the robot.
+* **A**: read in the app only. The layout is what the app sends or expects, and
+  the effect has not been seen.
+
+> [!WARNING]
+> Send nothing whose meaning is unknown. A neighbouring command may unpair or
+> reset the robot. After one session of writes to invented parameter names, the
+> robot stopped answering on every port and needed a power cycle.
+
+## Overview
+
+| Layer | Carries | Transport |
+|-------|---------|-----------|
+| IOTC | Discovery, sessions, channels | UDP, on a port the robot picks at boot |
+| AV, IOTC channel 0 | Video, audio, `IOCtrl` requests | IOTC data packets |
+| RDT, IOTC channel 1 | `MAVLink` control and status | IOTC data packets |
+
+## IOTC
+
+Datagrams go through TUTK's fixed `Charlie is the designer of P2P!!` transform.
+It is public obfuscation, not encryption. All integers are little-endian.
+
+| Command | Direction | Meaning | |
+|---------|-----------|---------|---|
+| `0x0601`, `0x0602` | client, robot | Discovery and its reply | V |
+| `0x0401`, `0x0402`, `0x0404` | both | Session request, accept, ready | V |
+| `0x0407`, `0x0408` | client, robot | Data | V |
+| `0x0427`, `0x0428` | client, robot | Keepalive, echoing 8 bytes | V |
+| `0x0417` | client | Close the session | V |
+
+* The robot never answers TUTK's classic port 32761. It picks a port
+  between 32768 and 60999, Linux's default range, at every boot. Discovery
+  requests sent to that port find it.
+* Header byte 15 selects DTLS (`1`) or plaintext (`0`). The EBO SE uses `0`.
+* A close is a 24-byte packet: the keepalive header with command `0x0417` and the
+  session id as body. The TUTK library sends it three times. A session that is not
+  closed is served for about a minute more.
+
+## AV
+
+A login of 570 bytes carries the identity at offset 24 and `SHA-256(token)` at
+offset 281. The start sequence is then `0x32a`, `0x1ff`, `0x9936`, `0x300`,
+preceded by `0x9930` on firmware that requires it.
+
+### Media chunks
+
+A chunk starts with `0x0c`. Bit 0 of the next byte marks the last chunk of a
+frame, bit 2 a repeated chunk, and bit 3 selects a header of 24 bytes instead of
+16. The media header follows:
+
+| Offset | Size | Field |
+|--------|------|-------|
+| 0 | 1 | Kind: `0x03` audio, `0x05` keyframe, `0x07` delta frame, `0x08` repeated delta |
+| 2 | 2 | Sequence, shared by audio and video |
+| 4 | 2 | Chunks in the frame |
+| 6 | 2 | Index, meaningless on the last chunk |
+| 20 | | Data |
+
+About one packet in 20 has kind `0x0c` and 1044 bytes. Its purpose is unknown.
+
+### Frame trailer
+
+Each frame ends with 16 bytes, and otherwise starts with an Annex-B start code:
+
+| Offset | Size | Field | |
+|--------|------|-------|---|
+| 0 | 2 | Codec: `0x4e` H.264, `0x50` H.265, `0x8a` G.711 A-law | V |
+| 2 | 1 | 1 for a keyframe | V |
+| 3 | 1 | Camera index, always 0 | V |
+| 4 | 1 | Open sessions | V |
+| 6 | 2 | `01 00` at 848x480, `00 01` at 1920x1080 | V |
+| 8 | 4 | Frame number, wraps at 512 and keeps counting while video is stopped | V |
+| 12 | 4 | Milliseconds | V |
+
+### Acknowledgements
+
+The client acknowledges chunks with a `0x09` packet that holds the last sequence
+acknowledged at offset 8 and the last one received at offset 10. The robot stops
+sending video **and executing `IOCtrl` requests** while chunks are unacknowledged,
+so a frame that never completes has to be acknowledged too. The robot's own `0x09`
+packets hold the number of the last `IOCtrl` it executed at offset 12.
+
+### `IOCtrl` requests
+
+`ebo ioctl <type> [payload]` sends one, with eight zero bytes by default, and
+prints the reply. A reply has the request's type plus one.
+
+| Type | Meaning | |
+|------|---------|---|
+| `0x01ff`, `0x02ff` | Start, stop video. The session stays open | V |
+| `0x0300`, `0x0301` | Start, stop the microphone | V |
+| `0x9930` | Authorization with a token from Enabot's server | A |
+| `0x9936` | Part of the start sequence, answered with `0x9937` | V |
+| `0x990a`, `0x990c` | Set, get the quality. `[channel, bitrate, 1]` as `i32`: auto 0, 0, high 1, 4096, medium 3, 1500, low 3, 768 | V |
+| `0x9906`, `0x9908` | The same for older firmware | get V |
+| `0x9960`, `0x9962` | Set, get the encoder. `[type, 0, 0]` as `i32`: 0 H.264, 1 H.265 | V |
+| `0x9901` | Take a photo, stored on the robot | A |
+| `0x9902`, `0x9903` | Start, stop a recording, stored on the robot | A |
+| `0x0350`, `0x0351` | Start, stop the speaker, see below | A |
+| `0x9928` | Choose the target of the tracking mode | A |
+| `0x9950` | List the stored files | A |
+
+The robot sends `0x0040` unasked. It never answers `0x0322`, `0x0325`, `0x0330`
+and `0x0344`, which are TUTK's standard stream, device and Wi-Fi queries.
+
+The app also uses `0x9910`, `0x9911`, `0x9918` to `0x9926` around tracking, and
+`0x9952`. Their exact meaning is not established.
+
+### Speaker (A)
+
+The roles are reversed: the client runs an AV **server** on IOTC channel 2, then
+sends `0x0350` with `[2 as u32, 1 when the server is up, 0, 0, 0]`. Sound is G.711
+A-law with a 16-byte header: `8a 00 0e 00`, eight zero bytes, and the time in
+milliseconds. The handshake of the AV server is not known.
+
+## RDT
+
+A 20-byte header with the magic `5a 97 c2 f1`, on IOTC channel 1.
+
+| Type | Meaning |
+|------|---------|
+| `0x01`, `0x41` | Hello and its acknowledgement. Byte 17 is the sender's instance id |
+| `0x02`, `0x46` | Data and its acknowledgement |
+
+Data must carry the **receiver's** instance id in byte 17. The robot announces its
+id in its hello, and silently discards data without it. It also discards data sent
+as type `0x46`.
+
+## MAVLink
+
+Version 1 framing with sequence, system and component ids at 0. The dialect is
+Enabot's own, with 141 messages. These concern the EBO SE:
+
+| Id | Name | CRC extra | Payload | |
+|----|------|-----------|---------|---|
+| 14 | Change Wi-Fi | 140 | One zero byte | V |
+| 15 | System information | 91 | See below | V |
+| 16, 17 | Credentials request and report, over TCP 9990 | 37, - | | A |
+| 153 | List schedules | 250 | `type u8` | A |
+| 154 | Schedule | 88 | See below | A |
+| 155 | Set a schedule | 84 | See below | A |
+| 156, 157 | Schedule command and its result | 208, 195 | `id i32, type u8, request u8` | A |
+| 200 | Command | 196 | `command u16, 255, 1` | V |
+| 202 | Drive | 211 | `0 f32, -forward f32, turn f32, 0 f32, 0 u8`, repeated while moving | V |
+| 203 | Status | | `bits u32, ...`: bit 3 returning to the dock, bit 4 battery empty | A |
+| 207 | Battery | | `volts f32, ..., percent u8` at 16, `charging u8` at 17 | V |
+| 222 | Heartbeat | | `u16`: `0x0400` on the dock, `0x0008` standing still | V |
+| 226 | Read a parameter | 100 | `-1 i16, 255, 3, name [32]`, answered with 228 | V |
+| 228 | Parameter value | | `value f32, count u16, index u16, name [32], type u8` | V |
+| 229 | Write a parameter | 208 | `value f32, 255, 3, name [32], type u8`, answered with 228 | V |
+
+Older robots use one message per setting instead of parameters: 25 volume, 27
+eyes, 39 obstacle avoidance and 205 speed, each with one byte (A).
+
+### Commands
+
+Message 200 carries a number:
+
+| Command | Meaning | In `ebo` | |
+|---------|---------|----------|---|
+| 40154 | Go to the dock | `action dock` | V |
+| 40109 | Send the system information, message 15 | | V |
+| 40129 | Shake, the button that frees a stuck robot | | A |
+| 40104 | Go and charge, after a low battery warning | | A |
+| 40113, 40114 | Laser on, off, on robots that have the module | | A |
+| 40156 | Report the state of the SD card | | A |
+
+The app also sends 40112, 40115, 40116, 40120, 40130, 40131, 40150, 40155, 40157,
+40162 and 40164 to 40168. Their meaning is not established, so do not send them.
+
+### Parameters
+
+A parameter is named `group-key`. A **number** has type 6 and a **switch** type 11.
+The robot stores a number sent as a switch as 1. The reply to a write repeats the
+value sent, even for a name that does not exist, so only a read shows what is
+stored.
+
+| Parameter | Type | Values | In `ebo` | |
+|-----------|------|--------|----------|---|
+| `control-speed` | number | 0 to 100, scales every movement | `speed set` | V |
+| `video-night_vision` | number | 0 auto, 1 day, 2 night | `action night-on`, `night-off` | V |
+| `display-enable` | switch | Eyes | `action eyes-on`, `eyes-off` | A |
+| `control-auto_avoidance` | switch | Obstacle avoidance | `action avoid-on`, `avoid-off` | A |
+| `control-fallarrest` | switch | Fall arrest | `action fall-on`, `fall-off` | A |
+| `security_patrol-enable` | switch | Allow patrols, starts nothing by itself | `action patrol-on`, `patrol-off` | V |
+| `power-sleep` | switch | Sleep | `action sleep`, `wake` | A |
+| `audio-call_volume` | number | 0 to 100, the speaker during a call | `volume set` | A |
+| `audio-volume` | number | The robot's own sounds | | A |
+| `camera-sleep` | switch | Camera off | | A |
+| `recharge-mode` | switch | Return to the dock by itself | | A |
+| `drive-mode` | number | | | A |
+| `movement_record-switch` | switch | Record on movement | | A |
+| `security_fixed-enable`, `-notify` | switch | Watch a fixed area, notify | | A |
+| `security_fixed-sensitivity`, `-notify_interval`, `-range_point1_x`, `_y`, `-range_point2_x`, `_y` | number | The watched area | | A |
+| `wifi_roam-enable` | switch | Roam between access points | | A |
+| `video_encryption-enable` | switch | | | A |
+| `bullet_screen-enable` | switch | | | A |
+| `time-timezone`, `system-language`, `system-region_codes` | number | | | A |
+
+### System information (V)
+
+213 bytes of NUL-terminated text, sent in reply to command 40109:
+
+| Offset | Size | Field |
+|--------|------|-------|
+| 0 | 16 | Model, `ebo catpal se` |
+| 16 | 25 | Serial number |
+| 41 | 32 | Bluetooth firmware |
+| 73 | 32 | Camera firmware |
+| 105 | 32 | Motor controller firmware |
+| 137 | 10 | Hardware version |
+| 147 | 32 | Wi-Fi network |
+| 179 | 18 | MAC address |
+| 197 | 16 | IPv4 address |
+
+### Schedules (A)
+
+The robot stores patrols (type 2) and skills (type 5). Setting one takes, in order:
+`id i32`, six parameters as `i32`, then as `u8` the type, enabled, a bit mask of
+weekdays, the start hour and minute, and the end hour and minute. A listed schedule
+has the count and its index between the type and enabled. The meaning of the six
+parameters is not established.
+
+## Sending a message `ebo` has no command for
+
+`ebo raw-mavlink <hex>` sends one frame, and fails if the robot does not
+acknowledge it. In `ebo stream`, `raw <hex>` does the same within the session, and
+`RUST_LOG=ebo_rs=debug` prints the replies that `ebo` does not decode.
+
+This builds a frame:
+
+```python
+import struct
+
+def frame(message_id, payload, crc_extra):
+    header = bytes([len(payload), 0, 0, 0, message_id])
+    crc = 0xFFFF
+    for byte in header + payload + bytes([crc_extra]):
+        t = (byte ^ crc) & 0xFF
+        t = (t ^ t << 4) & 0xFF
+        crc = (crc >> 8) ^ (t << 8) ^ (t << 3) ^ (t >> 4)
+    return (b"\xfe" + header + payload + struct.pack("<H", crc)).hex()
+
+# Ask for the system information
+print(frame(200, struct.pack("<HBB", 40109, 255, 1), 196))
+# Read a parameter
+print(frame(226, struct.pack("<hBB32s", -1, 255, 3, b"control-speed"), 100))
+# Set night vision to automatic: a number, so type 6
+print(frame(229, struct.pack("<fBB32sB", 0, 255, 3, b"video-night_vision", 6), 208))
+```
+
+```bash
+{ sleep 10; echo "raw fe04000000c8ad9cff0178ba"; sleep 3; echo quit; } |
+  RUST_LOG=ebo_rs=debug ebo stream --quiet >/dev/null
+```
+
+## Pairing and Wi-Fi
+
+The robot scans QR codes of the form `s=<ssid>&p=<password>&m=<mode>`, with both
+values in Base64:
+
+| Mode | Used for | |
+|------|----------|---|
+| `m=1` | A paired robot changes network, after message 14 | V |
+| `m=2&k=<key>&r=<region>` | Pairing an EBO SE. The key comes from Enabot's server, the region is `INT` or `CN` in Base64 | A |
+| `m=0` | Pairing an EBO S or an EBO Pro. The robot then announces itself on UDP 9989 and hands out its credentials on TCP 9990 | A |
+
+## What the robot contacts
+
+The robot uses `8.8.8.8` and `223.5.5.5` when DHCP gives it no DNS server. It works
+with all of these unreachable (V):
+
+| Name | |
+|------|---|
+| `ebo.enabotserverintl.com` | Enabot's server, tried in four rounds before the local service starts |
+| `*.iotcplatform.com` | TUTK's servers, for remote access |
+| `www.linux.org` | Probably a connectivity check |
+| `*.pool.ntp.org`, `ntp1.aliyun.com`, `time.asia.apple.com` | Time |
+
+## Dead ends
+
+* **Wi-Fi signal**: message 125 exists in the dialect, but only for factory tests,
+  and the app shows no signal for this model.
+* **Obstacle detection**: no message reports an obstacle on this model.
+* **Remote access** goes through TUTK's servers, and is out of scope.
