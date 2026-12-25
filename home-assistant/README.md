@@ -12,10 +12,10 @@ the configuration directory.
 
 ## Install
 
-1. In [HACS](https://hacs.xyz), open *Custom repositories* from the menu at the top right.
-   Add `https://github.com/gilbsgilbs/ebo-rs` with the type *Integration*.
+1. Under *Settings > Marketplace*, select *Add from link*, and enter
+   `https://github.com/gilbsgilbs/ebo-rs`. Home Assistant asks for a GitHub account.
 
-2. Find **Enabot EBO SE** in HACS, download it, and restart Home Assistant.
+2. Select **Enabot EBO SE** in the list, install it, and restart Home Assistant.
 
 3. Copy `ebo.toml` to `/config/ebo.toml`. The [user guide](../docs/user-guide.md) explains
    how to get that file. Set `robot_ip` in it to the address Home Assistant reaches the
@@ -33,7 +33,7 @@ the configuration directory.
 
 ### From source
 
-This replaces the two steps in HACS.
+This replaces the first two steps.
 
 1. From the root of the repository, build the two files that git does not hold, the
    dashboard card and the `ebo` program. This needs Docker only:
