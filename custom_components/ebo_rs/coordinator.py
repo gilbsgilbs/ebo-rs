@@ -74,7 +74,7 @@ SETTINGS = (
 
 QUALITIES = ["auto", "high", "medium", "low"]
 
-# These match what `stream_cmd` in src/main.rs logs.
+# These match what `stream_cmd` in src/bin/ebo/stream.rs logs.
 _BATTERY_LINE = re.compile(r"battery (\d+)% charge=(\d+)")
 _PARAM_LINE = re.compile(r": ([a-z_]+-[a-z_]+) = (-?[\d.]+)$")
 

@@ -15,7 +15,7 @@ pedantic = "warn"
 
 [[bin]]
 name = "ebo"
-path = "src/main.rs"
+path = "src/bin/ebo/main.rs"
 
 [dependencies]
 aes = "0.9"
