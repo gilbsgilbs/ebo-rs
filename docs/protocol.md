@@ -185,7 +185,7 @@ Enabot's own, with 141 messages. These concern the EBO SE:
 | 200 | Command | 196 | `command u16, 255, 1` | V |
 | 201 | Result of a command | | `command u16, 255, component u8, result u8` | A |
 | 202 | Drive | 211 | `0 f32, -forward f32, turn f32, 0 f32, 0 u8`, repeated while moving | V |
-| 203 | Status | | `bits u32, ...`: bit 3 returning to the dock, bit 4 battery empty | A |
+| 203 | Status | | `bits u32, ...`: bit 4 battery empty (A). Bit 3 means returning to the dock in the app, but the robot always sets it | V |
 | 207 | Battery | | `volts f32, ..., percent u8` at 16, `charging u8` at 17 | V |
 | 217 | Progress of a firmware update | | | A |
 | 222 | Heartbeat | | `u16`: `0x0400` on the dock, `0x0008` standing still | V |
@@ -241,13 +241,13 @@ stored.
 |-----------|------|--------|----------|---|
 | `control-speed` | number | 0 to 100, scales every movement | `speed set` | V |
 | `video-night_vision` | number | 0 auto, 1 day, 2 night. Auto takes about 5 seconds to react | `action night-auto`, `night-on`, `night-off` | V |
-| `display-enable` | switch | Eyes | `action eyes-on`, `eyes-off` | A |
-| `control-auto_avoidance` | switch | Obstacle avoidance | `action avoid-on`, `avoid-off` | A |
+| `display-enable` | switch | The animated eyes or heart on its face | `action eyes-on`, `eyes-off` | V |
+| `control-auto_avoidance` | switch | Stops a few centimetres in front of an obstacle | `action avoid-on`, `avoid-off` | V |
 | `control-fallarrest` | switch | Fall arrest | `action fall-on`, `fall-off` | A |
 | `security_patrol-enable` | switch | Allow patrols, starts nothing by itself | | V |
-| `power-sleep` | switch | Sleep | `action sleep`, `wake` | A |
+| `power-sleep` | switch | Sleep, see below | `action sleep`, `wake` | V |
 | `audio-call_volume` | number | 0 to 100, how loud the client's sound plays | `volume set` | V |
-| `audio-volume` | number | The robot's own sounds | | A |
+| `audio-volume` | number | 0 to 100, how loud the robot's own sounds are | | V |
 | `camera-sleep` | switch | Camera off | | A |
 | `recharge-mode` | switch | Return to the dock by itself | | A |
 | `drive-mode` | number | | | A |
@@ -258,6 +258,10 @@ stored.
 | `video_encryption-enable` | switch | | | A |
 | `bullet_screen-enable` | switch | | | A |
 | `time-timezone`, `system-language`, `system-region_codes` | number | | | A |
+
+Asleep, the robot switches its camera off and sends no video, sound or battery reports. It
+still accepts connections, but the only command it has been seen to follow is waking up,
+which takes effect at once. Its face stays on (V).
 
 ### System information (V)
 

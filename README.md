@@ -30,7 +30,8 @@ ebo wifi "My network" --png code.png
 | Drive, dock, undock | The robot acknowledges every command. It finds its dock by itself |
 | Night vision, speed level | Verified on the robot |
 | Patrol | Drives around the room and returns to its dock. The robot needs a time server |
-| Eyes, obstacle avoidance, fall arrest, sleep | Accepted by the robot, effect not observed |
+| Eyes, obstacle avoidance, sleep | Verified on the robot |
+| Fall arrest | Accepted by the robot, effect not observed |
 | Battery | Percentage, charging flag, voltage |
 | Wi-Fi change | A QR code that the robot scans |
 | First pairing | Needs the ROLA app once |
