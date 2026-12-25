@@ -40,6 +40,8 @@ const CMD_KEEPALIVE_RES: u16 = 0x0428;
 const IOTC_CHANNEL_MAIN: u8 = 0;
 /// Channel carrying RDT, and therefore `MAVLink` control and status.
 pub const CHANNEL_RDT: u8 = 1;
+/// Channel on which the robot receives sound.
+pub const CHANNEL_SPEAKER: u8 = 2;
 
 /// TUTK version advertised in the discovery packet: 4.3.9.1, matching the
 /// TUTK build loaded by the ROLA app (`4.3.9.1-0-g0289dfa-R1_openssl_android`).
@@ -50,6 +52,7 @@ pub struct Iotc {
     sender: IotcSender,
     main_rx: mpsc::Receiver<Vec<u8>>,
     rdt_rx: mpsc::Receiver<Vec<u8>>,
+    speaker_rx: mpsc::Receiver<Vec<u8>>,
     _task: tokio::task::JoinHandle<()>,
 }
 
@@ -100,23 +103,26 @@ impl Iotc {
         };
         let (main_tx, main_rx) = mpsc::channel(512);
         let (rdt_tx, rdt_rx) = mpsc::channel(64);
-        let task = tokio::spawn(receive_loop(sender.clone(), main_tx, rdt_tx));
+        let (speaker_tx, speaker_rx) = mpsc::channel(64);
+        let task = tokio::spawn(receive_loop(sender.clone(), main_tx, rdt_tx, speaker_tx));
 
         Ok(Self {
             sender,
             main_rx,
             rdt_rx,
+            speaker_rx,
             _task: task,
         })
     }
 
-    /// Split the session into a write handle and independent AV/RDT readers.
+    /// Split the session into a write handle and the AV, RDT and speaker readers.
     #[must_use]
-    pub fn split(self) -> (IotcSender, IotcReceiver, IotcReceiver) {
+    pub fn split(self) -> (IotcSender, IotcReceiver, IotcReceiver, IotcReceiver) {
         let Self {
             sender,
             main_rx,
             rdt_rx,
+            speaker_rx,
             _task,
         } = self;
         (
@@ -128,6 +134,10 @@ impl Iotc {
             IotcReceiver {
                 rx: rdt_rx,
                 name: "RDT",
+            },
+            IotcReceiver {
+                rx: speaker_rx,
+                name: "speaker",
             },
         )
     }
@@ -231,6 +241,7 @@ async fn receive_loop(
     sender: IotcSender,
     main_tx: mpsc::Sender<Vec<u8>>,
     rdt_tx: mpsc::Sender<Vec<u8>>,
+    speaker_tx: mpsc::Sender<Vec<u8>>,
 ) {
     let mut buf = vec![0u8; 2048];
     loop {
@@ -282,6 +293,7 @@ async fn receive_loop(
                 let sent = match channel {
                     IOTC_CHANNEL_MAIN => main_tx.send(payload).await.is_ok(),
                     CHANNEL_RDT => rdt_tx.send(payload).await.is_ok(),
+                    CHANNEL_SPEAKER => speaker_tx.send(payload).await.is_ok(),
                     _ => true,
                 };
                 if !sent {

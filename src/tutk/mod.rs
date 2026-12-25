@@ -3,4 +3,5 @@
 pub mod av;
 pub mod iotc;
 pub mod rdt;
+pub mod speaker;
 pub mod transcode;

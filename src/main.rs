@@ -5,15 +5,16 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand, ValueEnum};
 use image::{ImageFormat, Luma};
 use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::task::JoinHandle;
 
 use ebo_rs::config::{Config, create_private};
 use ebo_rs::ebo::discover;
@@ -97,15 +98,25 @@ enum Cmd {
 
     /// Stream raw H.265 video (Annex-B) to stdout and accept commands on stdin.
     Stream {
-        /// Write raw audio frames to this file.
+        /// Write the sound to this file, as headerless G.711 A-law, 8 kHz mono.
         #[arg(long)]
         audio_out: Option<PathBuf>,
+        /// Play this file or pipe on the robot's speaker as it is written, in the
+        /// same format.
+        #[arg(long)]
+        audio_in: Option<PathBuf>,
         /// Do not print stream statistics to stderr.
         #[arg(long)]
         quiet: bool,
         /// Stop the robot's audio feed as soon as the session is up.
         #[arg(long)]
         no_audio: bool,
+    },
+
+    /// Play a sound file on the robot's speaker.
+    Say {
+        /// Headerless G.711 A-law, 8 kHz mono.
+        sound: PathBuf,
     },
 
     /// Move the robot to another Wi-Fi network, with a QR code it scans.
@@ -338,6 +349,7 @@ enum Task {
     },
     Stream {
         audio_out: Option<PathBuf>,
+        audio_in: Option<PathBuf>,
         quiet: bool,
         no_audio: bool,
     },
@@ -468,6 +480,9 @@ fn task_from(command: Cmd) -> Result<Task> {
             value: level,
         },
         Cmd::Action { action } => Task::Run(Command::Action(action)),
+        Cmd::Say { sound } => Task::Run(Command::Say(
+            std::fs::read(&sound).with_context(|| format!("read {}", sound.display()))?,
+        )),
         Cmd::Wifi { ssid, png } => {
             let password = rpassword::prompt_password("Wi-Fi password: ")?;
             let code = wifi_code(&ssid, &password)?;
@@ -484,10 +499,12 @@ fn task_from(command: Cmd) -> Result<Task> {
         }
         Cmd::Stream {
             audio_out,
+            audio_in,
             quiet,
             no_audio,
         } => Task::Stream {
             audio_out,
+            audio_in,
             quiet,
             no_audio,
         },
@@ -567,9 +584,13 @@ async fn main() -> Result<()> {
         }
         Task::Stream {
             audio_out,
+            audio_in,
             quiet,
             no_audio,
         } => {
+            if let Some(path) = audio_in {
+                tokio::spawn(relay_sound(path, commands.clone()));
+            }
             if no_audio {
                 commands.send(Command::Audio(false)).await?;
             }
@@ -698,8 +719,12 @@ async fn run_one_command(
     commands: &mpsc::Sender<Command>,
     cmd: Command,
 ) -> Result<()> {
+    let playing = match &cmd {
+        Command::Say(sound) => Duration::from_millis(sound.len() as u64 / 8),
+        _ => Duration::ZERO,
+    };
     commands.send(cmd).await.context("send command")?;
-    let acknowledged = wait_for(robot, REPLY_TIMEOUT, |event| match event {
+    let acknowledged = wait_for(robot, REPLY_TIMEOUT + playing, |event| match event {
         Event::CommandDone { acknowledged } => Some(*acknowledged),
         Event::Quit => Some(false),
         _ => None,
@@ -1003,47 +1028,132 @@ async fn ioctl_cmd(
     Ok(())
 }
 
+/// Play what is written to `path` until it ends.
+async fn relay_sound(path: PathBuf, commands: mpsc::Sender<Command>) {
+    let relay = async {
+        let mut file = tokio::fs::File::open(&path).await?;
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = file.read(&mut buf).await?;
+            if n == 0
+                || commands
+                    .send(Command::Say(buf[..n].to_vec()))
+                    .await
+                    .is_err()
+            {
+                return std::io::Result::Ok(());
+            }
+        }
+    };
+    if let Err(error) = relay.await {
+        tracing::warn!(%error, "cannot play {}", path.display());
+    }
+}
+
+/// Frames that wait for a slow reader before new ones are dropped.
+const OUTPUT_BACKLOG: usize = 30;
+/// How long the last frames may take to write.
+const FINISH_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// A file or a pipe that never makes the session wait for its reader.
+struct Output {
+    queue: mpsc::Sender<Vec<u8>>,
+    writer: JoinHandle<std::io::Result<()>>,
+}
+
+impl Output {
+    fn new(mut file: impl AsyncWrite + Unpin + Send + 'static) -> Self {
+        let (queue, mut queued) = mpsc::channel::<Vec<u8>>(OUTPUT_BACKLOG);
+        let writer = tokio::spawn(async move {
+            while let Some(data) = queued.recv().await {
+                file.write_all(&data).await?;
+                file.flush().await?;
+            }
+            Ok(())
+        });
+        Self { queue, writer }
+    }
+
+    /// Queue `data`. Returns false if the reader is too slow to take it.
+    fn write(&self, data: Vec<u8>) -> Result<bool> {
+        match self.queue.try_send(data) {
+            Ok(()) => Ok(true),
+            Err(TrySendError::Full(_)) => Ok(false),
+            Err(TrySendError::Closed(_)) => bail!("nothing reads the output any more"),
+        }
+    }
+
+    async fn finish(self) -> Result<()> {
+        drop(self.queue);
+        tokio::time::timeout(FINISH_TIMEOUT, self.writer).await???;
+        Ok(())
+    }
+}
+
+/// The delimiter that opens the next frame. Sent early, it spares the reader the wait
+/// for that frame to know that this one is complete.
+fn frame_delimiter(codec: u8) -> &'static [u8] {
+    match ebo_rs::tutk::av::codec_name(codec) {
+        "H264" => &[0, 0, 0, 1, 0x09, 0xf0],
+        "H265" => &[0, 0, 0, 1, 0x46, 0x01, 0x50],
+        _ => &[],
+    }
+}
+
+/// Silence in G.711 A-law.
+const SILENCE: u8 = 0xd5;
+/// Sound this late is replaced by silence.
+const SOUND_LATE: Duration = Duration::from_millis(100);
+
+/// The silence that fills `gap`.
+fn silence(gap: Duration) -> Vec<u8> {
+    let samples = gap.as_millis() * 8;
+    vec![SILENCE; usize::try_from(samples).unwrap_or_default()]
+}
+
+/// Pass on the commands typed on stdin, until it closes or one is `quit`.
+async fn read_commands(commands: mpsc::Sender<Command>) {
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    loop {
+        let line = match lines.next_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(error) => {
+                tracing::warn!(%error, "stdin read failed; no more commands will be read");
+                break;
+            }
+        };
+        let cmd = match parse_control_line(&line) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                eprintln!("{err}");
+                eprintln!("commands: move <forward> <turn> [ms] | action <name> | stop | quit");
+                continue;
+            }
+        };
+        let last = matches!(cmd, Command::Quit);
+        // A closed channel means the event loop is gone, so further
+        // commands would vanish without a word.
+        if commands.send(cmd).await.is_err() || last {
+            break;
+        }
+    }
+}
+
 async fn stream_cmd(
     robot: &mut Robot,
     commands: &mpsc::Sender<Command>,
     audio_out: Option<PathBuf>,
     quiet: bool,
 ) -> Result<()> {
-    // stdin -> command channel
-    let stdin_tx = commands.clone();
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(tokio::io::stdin()).lines();
-        loop {
-            let line = match lines.next_line().await {
-                Ok(Some(line)) => line,
-                Ok(None) => break, // stdin closed
-                Err(error) => {
-                    tracing::warn!(%error, "stdin read failed; no more commands will be read");
-                    break;
-                }
-            };
-            let cmd = match parse_control_line(&line) {
-                Ok(cmd) => cmd,
-                Err(err) => {
-                    eprintln!("{err}");
-                    eprintln!("commands: move <forward> <turn> [ms] | action <name> | stop | quit");
-                    continue;
-                }
-            };
-            let last = matches!(cmd, Command::Quit);
-            // A closed channel means the event loop is gone, so further
-            // commands would vanish without a word.
-            if stdin_tx.send(cmd).await.is_err() || last {
-                break;
-            }
-        }
-    });
-
-    let mut stdout = tokio::io::stdout();
-    let mut audio = match audio_out {
-        Some(path) => Some(tokio::fs::File::create(&path).await?),
+    tokio::spawn(read_commands(commands.clone()));
+    let video = Output::new(tokio::io::stdout());
+    let mut skipping = false;
+    let sound = match audio_out {
+        Some(path) => Some(Output::new(tokio::fs::File::create(&path).await?)),
         None => None,
     };
+    let mut sound_until = tokio::time::Instant::now();
     let mut video_format = None;
     let mut audio_codec = None;
     let started = tokio::time::Instant::now();
@@ -1054,7 +1164,7 @@ async fn stream_cmd(
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             event = robot.next_event() => match event? {
-                Event::Media(Media::Video { data, codec, keyframe }) => {
+                Event::Media(Media::Video { mut data, codec, keyframe }) => {
                     // The robot re-encodes when the quality level or the
                     // encoder changes, so this is reported on every change,
                     // not just once. Only a keyframe carries the parameter set
@@ -1066,17 +1176,25 @@ async fn stream_cmd(
                             tracing::info!("video codec: {}", describe_video(format));
                         }
                     }
-                    stdout.write_all(&data).await?;
-                    stdout.flush().await?;
+                    data.extend_from_slice(frame_delimiter(codec));
+                    if !skipping || keyframe {
+                        skipping = !video.write(data)?;
+                    }
+                    let gap = sound_until.elapsed();
+                    if let Some(sound) = &sound
+                        && gap > SOUND_LATE
+                    {
+                        sound.write(silence(gap))?;
+                        sound_until += gap;
+                    }
                 }
-                Event::Media(Media::Audio { data, codec, flags }) => {
+                Event::Media(Media::Audio { data, codec, .. }) => {
                     if audio_codec.replace(codec) != Some(codec) {
                         tracing::info!("audio codec: {}", ebo_rs::tutk::av::audio_codec_name(codec));
                     }
-                    if let Some(f) = audio.as_mut() {
-                        f.write_all(&[codec, flags]).await?;
-                        f.write_all(&u16::try_from(data.len())?.to_le_bytes()).await?;
-                        f.write_all(&data).await?;
+                    if let Some(sound) = &sound {
+                        sound.write(data)?;
+                        sound_until = tokio::time::Instant::now();
                     }
                 }
                 Event::Status(Status::Battery(b)) => tracing::info!("battery {}% charge={} {:.2}V", b.percent, b.charge, b.volts),
@@ -1104,9 +1222,12 @@ async fn stream_cmd(
             last_stats = tokio::time::Instant::now();
         }
     }
-    stdout.flush().await?;
     if !quiet {
         eprintln!("{}", stats_summary(robot.stats(), started.elapsed()));
+    }
+    video.finish().await?;
+    if let Some(sound) = sound {
+        sound.finish().await?;
     }
     Ok(())
 }

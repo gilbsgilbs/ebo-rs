@@ -24,7 +24,7 @@ ebo wifi "My network" --png code.png
 | Video | H.265 or H.264, 848x480 or 1920x1080, 30 frames a second |
 | Still image | The first keyframe, with an optional JPEG through `ffmpeg` |
 | Microphone | G.711 A-law, can be stopped and restarted |
-| Speaker | Not implemented |
+| Speaker | Plays files and live sound, G.711 A-law. Volume verified on the robot |
 | Drive, dock, undock | The robot acknowledges every command. It finds its dock by itself |
 | Night vision, speed level | Verified on the robot |
 | Eyes, obstacle avoidance, fall arrest, patrol, sleep | Accepted by the robot, effect not observed |

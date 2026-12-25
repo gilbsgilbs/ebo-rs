@@ -46,9 +46,11 @@ It is public obfuscation, not encryption. All integers are little-endian.
 
 ## AV
 
-A login of 570 bytes carries the identity at offset 24 and `SHA-256(token)` at
-offset 281. The start sequence is then `0x32a`, `0x1ff`, `0x9936`, `0x300`,
-preceded by `0x9930` on firmware that requires it.
+A login is two packets, `0x0000` with 570 bytes and `0x2000` with 572. Both carry
+a random id at offset 20, the identity at 24 and `SHA-256(token)` at 281. The
+robot answers with 60 bytes that start with `0x2100` and repeat the id. The start
+sequence is then `0x32a`, `0x1ff`, `0x9936`, `0x300`, preceded by `0x9930` on
+firmware that requires it.
 
 ### Media chunks
 
@@ -123,22 +125,33 @@ prints the reply. A reply has the request's type plus one.
 | `0x9960`, `0x9962` | Set, get the encoder. `[type, 0, 0]` as `i32`: 0 H.264, 1 H.265 | V |
 | `0x9901` | Take a photo, stored on the robot | A |
 | `0x9902`, `0x9903` | Start, stop a recording, stored on the robot | A |
-| `0x0350`, `0x0351` | Start, stop the speaker, see below | A |
+| `0x0350`, `0x0351` | Start, stop the speaker, see below | V |
 | `0x9928` | Choose the target of the tracking mode | A |
 | `0x9950` | List the stored files | A |
 
 The robot sends `0x0040` unasked. It never answers `0x0322`, `0x0325`, `0x0330`
 and `0x0344`, which are TUTK's standard stream, device and Wi-Fi queries.
 
-The app also uses `0x9910`, `0x9911`, `0x9918` to `0x9926` around tracking, and
-`0x9952`. Their exact meaning is not established.
+The app also uses `0x9910`, `0x9911`, `0x9918` to `0x9926` around tracking.
+Their exact meaning is not established.
 
-### Speaker (A)
+### Speaker (V)
 
-The roles are reversed: the client runs an AV **server** on IOTC channel 2, then
-sends `0x0350` with `[2 as u32, 1 when the server is up, 0, 0, 0]`. Sound is G.711
-A-law with a 16-byte header: `8a 00 0e 00`, eight zero bytes, and the time in
-milliseconds. The handshake of the AV server is not known.
+The roles are reversed: the client is the AV **server**, on IOTC channel 2.
+
+1. The client sends `0x0350` with the channel as `u64`.
+2. The robot sends a DTLS `ClientHello`, a record that starts with `0x16`. The
+   client answers with the text `recv dtls data!`, as the robot does on channel 0,
+   and the robot continues without encryption.
+3. The robot logs in with the same two packets, and repeats them until the client
+   answers `0x2000` as the robot would.
+4. The client sends sound as media chunks, one frame each: 640 bytes of G.711 A-law
+   at 8 kHz, then the trailer `8a 00 0e 00`, eight zero bytes and the time in
+   milliseconds.
+5. The client sends `0x0351`.
+
+The robot acknowledges the sound with `0x09` packets on channel 2. It removes what
+it plays from its microphone.
 
 ## RDT
 
@@ -211,7 +224,7 @@ stored.
 | `control-fallarrest` | switch | Fall arrest | `action fall-on`, `fall-off` | A |
 | `security_patrol-enable` | switch | Allow patrols, starts nothing by itself | `action patrol-on`, `patrol-off` | V |
 | `power-sleep` | switch | Sleep | `action sleep`, `wake` | A |
-| `audio-call_volume` | number | 0 to 100, the speaker during a call | `volume set` | A |
+| `audio-call_volume` | number | 0 to 100, how loud the client's sound plays | `volume set` | V |
 | `audio-volume` | number | The robot's own sounds | | A |
 | `camera-sleep` | switch | Camera off | | A |
 | `recharge-mode` | switch | Return to the dock by itself | | A |

@@ -15,7 +15,7 @@ use anyhow::{Result, bail};
 use sha2::{Digest, Sha256};
 use tokio::time::{Instant, timeout};
 
-use super::iotc::{IotcReceiver, IotcSender};
+use super::iotc::{CHANNEL_SPEAKER, IotcReceiver, IotcSender};
 
 /// Video/audio data ready for the application.
 #[derive(Debug, Clone)]
@@ -172,6 +172,8 @@ const IOTYPE_IPCAM_STOP: u32 = 0x2ff;
 const IOTYPE_AUDIO_START: u32 = 0x300;
 /// `IOTYPE_USER_IPCAM_AUDIOSTOP`.
 const IOTYPE_AUDIO_STOP: u32 = 0x301;
+const IOTYPE_SPEAKER_START: u32 = 0x350;
+const IOTYPE_SPEAKER_STOP: u32 = 0x351;
 /// EBO user-auth token message; see [`crate::ebo::start_token`].
 const IOTYPE_EBO_USER_AUTH: u32 = 0x9930;
 /// Marks an `IOCtrl` packet: `0x7000` from this client and on a reply,
@@ -501,6 +503,20 @@ impl AvSession {
             IOTYPE_AUDIO_STOP
         };
         self.send_io(io_type, &[0u8; 8]).await
+    }
+
+    /// Ask the robot to open or close its speaker.
+    ///
+    /// # Errors
+    /// Returns an error if the `IOCtrl` cannot be sent.
+    pub async fn speaker(&mut self, on: bool) -> Result<()> {
+        let io_type = if on {
+            IOTYPE_SPEAKER_START
+        } else {
+            IOTYPE_SPEAKER_STOP
+        };
+        let channel = u64::from(CHANNEL_SPEAKER).to_le_bytes();
+        self.send_io(io_type, &channel).await
     }
 
     /// Start or stop the robot's video feed. Status and control keep flowing

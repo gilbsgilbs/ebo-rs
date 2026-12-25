@@ -157,7 +157,7 @@ async fn rdt_hello_data_and_ack() {
     )
     .await
     .expect("mock discovery/session");
-    let (sender, _main_rx, rdt_rx) = iotc.split();
+    let (sender, _main_rx, rdt_rx, _speaker_rx) = iotc.split();
     let mut rdt = RdtChannel::open(sender, rdt_rx).await.expect("open");
     let payload = tokio::time::timeout(Duration::from_secs(3), rdt.recv(Duration::from_secs(2)))
         .await

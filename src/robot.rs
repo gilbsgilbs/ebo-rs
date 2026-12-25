@@ -13,6 +13,7 @@ use crate::ebo::mavlink::{self, ParamValue};
 use crate::tutk::av::{AvEvent, AvSession, Media};
 use crate::tutk::iotc::Iotc;
 use crate::tutk::rdt::RdtChannel;
+use crate::tutk::speaker::{self, Speaker};
 
 /// Housekeeping interval: timed commands, keepalives, stream-start retries.
 /// One ticker rather than several keeps the `select!` branches -- and so the
@@ -61,6 +62,9 @@ pub enum Command {
     /// Start or stop the robot's audio feed. Reports no `CommandDone`: an AV
     /// `IOCtrl` is not acknowledged.
     Audio(bool),
+    /// Play sound on the robot's speaker: headerless G.711 A-law, 8 kHz mono.
+    /// Reports one `CommandDone` once everything queued has played.
+    Say(Vec<u8>),
     /// Start or stop the robot's video feed, keeping the session. Reports no
     /// `CommandDone`, like [`Command::Audio`].
     Video(bool),
@@ -253,6 +257,7 @@ fn save_address(path: &Path, address: SocketAddr) -> std::io::Result<()> {
 pub struct Robot {
     av: AvSession,
     rdt: RdtChannel,
+    speaker: Speaker,
     cmd_rx: mpsc::Receiver<Command>,
     tick: Interval,
     pending: Option<Pending>,
@@ -289,7 +294,7 @@ impl Robot {
         {
             tracing::debug!(%error, "cannot remember the robot's address");
         }
-        let (sender, main_rx, rdt_rx) = iotc.split();
+        let (sender, main_rx, rdt_rx, speaker_rx) = iotc.split();
 
         crate::tutk::av::send_client_hello_probe(&sender)
             .await
@@ -308,7 +313,7 @@ impl Robot {
         .await
         .context("AV login/stream start")?;
 
-        let rdt = RdtChannel::open(sender, rdt_rx).await?;
+        let rdt = RdtChannel::open(sender.clone(), rdt_rx).await?;
 
         let mut tick = interval(TICK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -319,6 +324,7 @@ impl Robot {
             Self {
                 av,
                 rdt,
+                speaker: Speaker::new(sender, speaker_rx),
                 cmd_rx,
                 tick,
                 pending: None,
@@ -356,6 +362,7 @@ impl Robot {
                     AvEvent::Media(media) => Event::Media(media),
                     AvEvent::IoCtrl { io_type, data } => Event::IoCtrl { io_type, data },
                 }),
+                served = self.speaker.serve() => served?,
                 status = self.rdt.recv(Duration::from_millis(500)) => {
                     if let Some(payload) = status?
                         && let Some(event) = decode_status(&payload)
@@ -394,6 +401,9 @@ impl Robot {
             self.rdt.send(&mavlink::motor_frame(0.0, 0.0)).await?;
         }
         self.pending = None;
+        if self.speaker.is_open() {
+            self.av.speaker(false).await?;
+        }
         self.av.stop().await
     }
 
@@ -411,6 +421,16 @@ impl Robot {
         }
         self.av.resend_start_if_no_video().await?;
         self.warn_if_control_is_ignored();
+        match self.speaker.step(now).await? {
+            Some(speaker::Request::Open) => self.av.speaker(true).await?,
+            Some(speaker::Request::Close { played }) => {
+                self.av.speaker(false).await?;
+                return Ok(Some(Event::CommandDone {
+                    acknowledged: played,
+                }));
+            }
+            None => {}
+        }
         self.step_pending(now).await
     }
 
@@ -503,6 +523,10 @@ impl Robot {
             Command::RawMavlink(bytes) => self.rdt.send(&bytes).await?,
             Command::Audio(on) => {
                 self.av.audio(on).await?;
+                return Ok(None);
+            }
+            Command::Say(sound) => {
+                self.speaker.queue(&sound);
                 return Ok(None);
             }
             Command::Video(on) => {

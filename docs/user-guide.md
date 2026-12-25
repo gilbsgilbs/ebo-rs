@@ -117,7 +117,8 @@ ebo status
 # Drive
 ebo move forward --speed 0.5 --duration-ms 600
 ebo speed set 60                     # the robot's stored level, 0 to 100
-ebo volume set 40                    # speaker volume, 0 to 100
+ebo volume set 40                    # how loud `say` plays, 0 to 100
+ebo say hello.alaw                   # play a sound file on the robot, see below
 ebo move left
 ebo move stop
 
@@ -185,16 +186,24 @@ Pipe the raw stream to any HEVC-aware consumer:
 ebo stream --quiet | ffmpeg -f hevc -i - -c copy -f rtsp rtsp://127.0.0.1:8554/ebo
 ```
 
-Audio (listen-only, G.711) is discarded unless `--audio-out FILE` is given,
-which writes `[codec:u8][flags:u8][len:u16 LE][payload]` records.
+The sound is discarded unless `--audio-out FILE` is given, which writes
+headerless G.711 A-law, 8 kHz mono, with silence where the robot sent none:
+
+```bash
+ffplay -f alaw -ar 8000 sound.alaw
+```
+
+`ebo say` and `--audio-in` play the same format on the robot's speaker:
+
+```bash
+ffmpeg -i hello.mp3 -f alaw -ar 8000 -ac 1 hello.alaw
+```
+
+`--audio-in` also takes a pipe, and plays what is written to it at once.
 
 ## Limitations
 
 * **LAN only.** No relay, NAT traversal, cloud account or remote access.
-* One client at a time in practice: the robot accepts more, but they share its
-  bandwidth.
-* Audio is listen-only. There is no speaker output, so `ebo volume set` writes a
-  volume nothing can be heard at.
 * No Wi-Fi signal, and no obstacle telemetry, so "drive until something is in the
   way" cannot be built. The robot's own `control-auto_avoidance` setting is the
   only stopping mechanism, and its effect is unverified.
