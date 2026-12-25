@@ -142,17 +142,18 @@ frame to frame to confirm that it moved.
 ## Similar projects
 
 * [ebo-se-lan-bridge](https://github.com/lilium360/ebo-se-lan-bridge), for the EBO SE,
-  runs TUTK's own libraries on a Raspberry Pi and reaches Home Assistant over MQTT. You
-  extract the libraries from your own device. It plays the robot's sound, and does not
-  talk through it.
+  runs TUTK's proprietary libraries, which you extract from your own device, and reaches
+  Home Assistant over MQTT. The libraries only exist for 32-bit ARM, so it needs a
+  Raspberry Pi or an emulator. `ebo-rs` exists to avoid exactly that. The bridge plays the
+  robot's sound, and does not talk through it.
 * [ebo-body](https://github.com/jglwiz/ebo-body), for the EBO SE, is a bridge in Go with a
   web cockpit, made for recording data sets and for AI agents.
 * [ha-enabot](https://github.com/Playcolors-co/ha-enabot) brings the EBO Air 2 and other
   models to Home Assistant through Enabot's cloud. It does not support the EBO SE.
 
-`ebo-rs` is for the EBO SE only. It needs no vendor library, no cloud and no extra machine:
-one program speaks the protocol itself, and Home Assistant gets a native integration with a
-card to drive the robot. Only the first pairing still needs the ROLA app.
+`ebo-rs` is for the EBO SE only. It speaks the protocol itself, so it runs on any Linux
+machine without a vendor library, an emulator or the cloud. Home Assistant gets a native
+integration with a card to drive the robot. Only the first pairing still needs the ROLA app.
 
 ## Legal
 
