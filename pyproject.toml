@@ -20,8 +20,7 @@ Repository = "https://github.com/gilbsgilbs/ebo-rs"
 
 [dependency-groups]
 dev = [
-  "homeassistant",
-  "httpx2",
+  "homeassistant>=2026.12", # brings httpx2, in the only version it accepts
   "mypy",
   "pre-commit",
   "pytest",

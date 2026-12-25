@@ -212,7 +212,7 @@ ffmpeg -i hello.mp3 -f alaw -ar 8000 -ac 1 hello.alaw
 * **LAN only.** No relay, NAT traversal, cloud account or remote access.
 * No Wi-Fi signal, and no obstacle telemetry, so "drive until something is in the
   way" cannot be built. The robot's own `control-auto_avoidance` setting is the
-  only stopping mechanism, and its effect is unverified.
+  only stopping mechanism: `ebo action avoid-on`.
 * Patrols start now or not at all. Planned ones exist in the protocol but not in this
   client. The robot needs the right time to patrol, and gets it from a time server.
 
