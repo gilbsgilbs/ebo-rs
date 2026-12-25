@@ -58,13 +58,16 @@ frame, bit 2 a repeated chunk, and bit 3 selects a header of 24 bytes instead of
 
 | Offset | Size | Field |
 |--------|------|-------|
-| 0 | 1 | Kind: `0x03` audio, `0x05` keyframe, `0x07` delta frame, `0x08` repeated delta |
+| 0 | 1 | Kind: `0x03` audio, `0x05` keyframe, `0x07` delta frame. A resent chunk has the next even number |
 | 2 | 2 | Sequence, shared by audio and video |
 | 4 | 2 | Chunks in the frame |
 | 6 | 2 | Index, meaningless on the last chunk |
 | 20 | | Data |
 
-About one packet in 20 has kind `0x0c` and 1044 bytes. Its purpose is unknown.
+Before that header, byte 11 holds 20, the size of a parity group, and byte 10 the
+packet's index in it. The packet of index 20 has kind `0x0c` and 1044 bytes: a
+Reed-Solomon parity of the 20 others, media headers included, over GF(256) with the
+polynomial `0x11d`. `ebo` ignores it, because resent chunks arrive sooner.
 
 ### Frame trailer
 
@@ -82,11 +85,27 @@ Each frame ends with 16 bytes, and otherwise starts with an Annex-B start code:
 
 ### Acknowledgements
 
-The client acknowledges chunks with a `0x09` packet that holds the last sequence
-acknowledged at offset 8 and the last one received at offset 10. The robot stops
-sending video **and executing `IOCtrl` requests** while chunks are unacknowledged,
-so a frame that never completes has to be acknowledged too. The robot's own `0x09`
-packets hold the number of the last `IOCtrl` it executed at offset 12.
+The client acknowledges chunks with a `0x09` packet:
+
+| Offset | Size | Field |
+|--------|------|-------|
+| 8 | 2 | Last sequence before the first missing chunk |
+| 10 | 2 | Highest sequence received |
+| 12 | 2 | Last `IOCtrl` executed, which matters in the robot's packets |
+| 14 | 2 | Number of missing chunks |
+| 22 | 2 each | The missing chunks, counted from offset 8 |
+
+The robot resends a missing chunk once a later one is acknowledged. It paces its
+video by the acknowledgements, and stops sending video **and executing `IOCtrl`
+requests** without them, so acknowledge every chunk at once.
+
+### Probes
+
+Bit 3 of byte 1 marks a packet as a probe, with a timestamp at offset 8. The client
+answers with 20 bytes: `0b 00 0d 00`, then the timestamp at offset 8, the packets sent
+and received since the last probe at 10 and 12, and the loss in percent at 14. The
+packet number is at offset 4 of every packet. The robot measures the round trip this
+way and waits that long before it resends, so a wrong answer delays everything.
 
 ### `IOCtrl` requests
 

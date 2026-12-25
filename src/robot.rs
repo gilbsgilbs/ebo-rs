@@ -409,7 +409,6 @@ impl Robot {
             self.last_rdt_keepalive = now;
             self.rdt.hello().await?;
         }
-        self.av.ack_received().await?;
         self.av.resend_start_if_no_video().await?;
         self.warn_if_control_is_ignored();
         self.step_pending(now).await

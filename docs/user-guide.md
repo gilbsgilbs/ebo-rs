@@ -169,11 +169,9 @@ valid values rather than silently clamped. `ebo status` exits non-zero if the
 robot connects but reports no status, and a command the robot never
 acknowledges is an error rather than a silent no-op.
 
-Run one client at a time. The robot accepts more, but they share its bandwidth:
-a second client lost 81% of its frames while the first one streamed.
-Reconnecting costs nothing, since `ebo` closes its session on exit. A client
-that is killed leaves its session open, and the robot keeps serving it for about
-a minute at the expense of the next one.
+The robot serves two clients at once, each with the full frame rate. `ebo` closes
+its session on exit. A client that is killed leaves its session open, and the robot
+keeps serving it for about a minute.
 
 The robot picks a new UDP port at every boot. `ebo` remembers the last one in the
 user's cache directory, so connecting takes two to four seconds. After a reboot of

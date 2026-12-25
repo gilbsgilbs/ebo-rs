@@ -4,11 +4,11 @@
 //! sends media packets with an 8-byte or 16-byte header (flag bit 3), followed
 //! by a chunk header and payload. A media frame may span several chunks; its
 //! last 16 bytes are the frame-info trailer. Audio and video share the chunk
-//! sequence counter, so it only detects loss between the chunks of one frame;
-//! a whole frame lost shows up in the trailer's own frame counter. Either way
-//! the client drops what is incomplete and waits for the next keyframe rather
-//! than emitting video a decoder cannot use.
+//! sequence counter. The robot resends a chunk that an acknowledgement reports as
+//! missing. If it does not come, the client drops the frame and waits for the next
+//! keyframe rather than emitting video a decoder cannot use.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -339,7 +339,11 @@ impl<'a> MediaChunk<'a> {
         if media.len() < 20 {
             return None;
         }
-        let kind = media[0];
+        // A resent chunk has the next even number for its kind.
+        let kind = match media[0] {
+            kind @ (4 | 6 | 8) => kind - 1,
+            kind => kind,
+        };
         if !matches!(kind, CHANNEL_AUDIO | CHANNEL_VIDEO | CHANNEL_VIDEO_DELTA) {
             return None;
         }
@@ -354,10 +358,13 @@ impl<'a> MediaChunk<'a> {
     }
 }
 
+/// The low 32 bits of the time in milliseconds, as the protocol's timestamps.
 fn unix_millis() -> u32 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX))
+        .map_or(0, |d| {
+            u32::try_from(d.as_millis() & u128::from(u32::MAX)).unwrap_or_default()
+        })
 }
 
 /// The state of the robot's video feed.
@@ -378,9 +385,8 @@ pub struct AvSession {
     io_seq: u16,
     seq_send_cmd1: u16,
     seq_send_cnt: u16,
-    /// The last media chunk received, and the last one acknowledged.
-    seq_received: u16,
-    seq_acked: u16,
+    chunks: ChunkQueue,
+    probe: Probe,
     seq_recv_cmd2: u16,
     video: VideoAssembler,
     /// The optional `0x9930` payload, kept so the start sequence can be
@@ -422,8 +428,8 @@ impl AvSession {
             io_seq: 0,
             seq_send_cmd1: 0,
             seq_send_cnt: 0,
-            seq_received: 0xffff,
-            seq_acked: 0xffff,
+            chunks: ChunkQueue::default(),
+            probe: Probe::default(),
             seq_recv_cmd2: 1,
             video: VideoAssembler::default(),
             start_token: start_token.map(<[u8]>::to_vec),
@@ -471,19 +477,6 @@ impl AvSession {
             "no video yet; re-sending the stream-start sequence"
         );
         self.send_start_sequence().await
-    }
-
-    /// Acknowledge the chunks received since the last acknowledgement.
-    ///
-    /// Without one, the robot stops sending video and executing commands.
-    ///
-    /// # Errors
-    /// Returns an error if the IOTC packet cannot be sent.
-    pub async fn ack_received(&mut self) -> Result<()> {
-        if self.seq_acked != self.seq_received {
-            self.send_ack_counters(unix_millis()).await?;
-        }
-        Ok(())
     }
 
     /// Stop the streams and close the robot's session.
@@ -571,6 +564,13 @@ impl AvSession {
     /// Returns an error if the IOTC channel fails.
     pub async fn next_event(&mut self) -> Result<AvEvent> {
         loop {
+            while let Some(packet) = self.chunks.pop() {
+                if let Some(chunk) = MediaChunk::parse(&packet)
+                    && let Some(media) = self.handle_chunk(&chunk)
+                {
+                    return Ok(AvEvent::Media(media));
+                }
+            }
             let payload = self.rx.recv().await?;
             tracing::trace!(
                 len = payload.len(),
@@ -582,9 +582,9 @@ impl AvSession {
             }
             self.ack_av_control(&payload).await?;
             if let Some(chunk) = MediaChunk::parse(&payload) {
-                if let Some(media) = self.handle_chunk(&chunk).await? {
-                    return Ok(AvEvent::Media(media));
-                }
+                let seq = chunk.seq;
+                self.chunks.push(seq, payload);
+                self.send_ack_counters(unix_millis()).await?;
                 continue;
             }
             if let Some((io_type, data)) = parse_ioctrl(&payload) {
@@ -593,7 +593,7 @@ impl AvSession {
                     data: data.to_vec(),
                 });
             }
-            if payload[0] == 0x0c {
+            if payload[0] == 0x0c && payload.get(16) != Some(&PARITY) {
                 tracing::debug!(
                     len = payload.len(),
                     payload = %hex::encode(&payload[..payload.len().min(64)]),
@@ -632,15 +632,14 @@ impl AvSession {
 
     /// Handle one media chunk: audio frames arrive whole, video is
     /// reassembled across chunks.
-    async fn handle_chunk(&mut self, chunk: &MediaChunk<'_>) -> Result<Option<Media>> {
-        self.seq_received = chunk.seq;
+    fn handle_chunk(&mut self, chunk: &MediaChunk<'_>) -> Option<Media> {
         if chunk.kind == CHANNEL_AUDIO {
             let audio = audio_frame(chunk);
             if let Some(Media::Audio { data, .. }) = &audio {
                 self.stats.audio_frames += 1;
                 self.stats.audio_bytes += data.len() as u64;
             }
-            return Ok(audio);
+            return audio;
         }
         tracing::trace!(
             kind = format!("0x{:02x}", chunk.kind),
@@ -649,9 +648,6 @@ impl AvSession {
             index = chunk.index,
             "AV video chunk"
         );
-        if chunk.last {
-            self.send_ack_counters(unix_millis()).await?;
-        }
         let media = self.video.push(chunk);
         if let Some(Media::Video { data, keyframe, .. }) = &media {
             // Frames already in flight arrive after a stop.
@@ -662,13 +658,20 @@ impl AvSession {
             self.stats.video_bytes += data.len() as u64;
             self.stats.keyframes += u64::from(*keyframe);
         }
-        Ok(media)
+        media
     }
 
     async fn ack_av_control(&mut self, payload: &[u8]) -> Result<()> {
         let now = unix_millis();
+        if payload[0] != PROBE_REPLY {
+            self.probe.received += 1;
+            if payload[1] & 0x08 != 0 && payload.len() >= 16 {
+                let reply = self.probe.answer(payload);
+                self.sender.send_plain(0, &reply).await?;
+            }
+        }
         match payload[0] {
-            // `ack_received` covers the media chunks.
+            // `next_event` acknowledges the media chunks.
             0x0c if MediaChunk::parse(payload).is_some() => {}
             0x0c => {
                 self.send_ack_counters(now).await?;
@@ -679,46 +682,28 @@ impl AvSession {
                 }
                 self.send_ack_counters(now).await?;
             }
-            0x0b => {
-                let mut p = [0u8; 20];
-                p[0] = 0x0b;
-                p[2] = 0x0d;
-                p[8..12].copy_from_slice(&now.to_le_bytes());
-                p[12..14].copy_from_slice(&self.seq_recv_cmd2.to_le_bytes());
-                p[14..16].copy_from_slice(&1u16.to_le_bytes());
-                p[16..20].copy_from_slice(&0x32u32.to_le_bytes());
-                self.sender.send_plain(0, &p).await?;
-            }
-            0x0a => {
-                let mut p = [0u8; 16];
-                p[0] = 0x0a;
-                p[1] = 0x08;
-                p[2] = 0x0d;
-                p[4..6].copy_from_slice(&self.seq_send_cnt.to_le_bytes());
-                self.seq_send_cnt = self.seq_send_cnt.wrapping_add(1);
-                p[8..12].copy_from_slice(&now.to_le_bytes());
-                p[12..14].copy_from_slice(&0x32u16.to_le_bytes());
-                self.sender.send_plain(0, &p).await?;
-            }
             _ => {}
         }
         Ok(())
     }
 
     async fn send_ack_counters(&mut self, now: u32) -> Result<()> {
-        let mut p = [0u8; 24];
+        let missing = self.chunks.missing();
+        let mut p = vec![0u8; 22];
         p[0] = 0x09;
         p[2] = 0x0d;
         p[4..6].copy_from_slice(&self.seq_send_cmd1.to_le_bytes());
         self.seq_send_cmd1 = self.seq_send_cmd1.wrapping_add(1);
-        p[8..10].copy_from_slice(&self.seq_acked.to_le_bytes());
-        p[10..12].copy_from_slice(&self.seq_received.to_le_bytes());
-        self.seq_acked = self.seq_received;
+        p[8..10].copy_from_slice(&self.chunks.next.wrapping_sub(1).to_le_bytes());
+        p[10..12].copy_from_slice(&self.chunks.last().to_le_bytes());
         p[12..14].copy_from_slice(&self.seq_recv_cmd2.to_le_bytes());
+        p[14..16].copy_from_slice(&u16::try_from(missing.len())?.to_le_bytes());
         p[18..20].copy_from_slice(&self.seq_send_cnt.to_le_bytes());
         self.seq_send_cnt = self.seq_send_cnt.wrapping_add(1);
         // The low 16 bits of the timestamp, which is what this field holds.
         p[20..22].copy_from_slice(&now.to_le_bytes()[..2]);
+        p.extend(missing.iter().flat_map(|offset| offset.to_le_bytes()));
+        p.resize(p.len().max(24), 0);
         self.sender.send_plain(0, &p).await
     }
 
@@ -874,6 +859,108 @@ fn frame_number(fi: &[u8]) -> u32 {
         .try_into()
         .unwrap_or([0; 4]);
     u32::from_le_bytes(bytes)
+}
+
+/// Kind of the Reed-Solomon parity packets. Resent chunks make them unnecessary.
+const PARITY: u8 = 0x0c;
+
+const PROBE_REPLY: u8 = 0x0b;
+
+/// Answers the probes with which the robot measures the round trip and the
+/// loss. It resends a chunk after the round trip it measured.
+#[derive(Default)]
+struct Probe {
+    /// The robot's packet number at the last probe.
+    packet: u16,
+    /// Packets received since.
+    received: u32,
+}
+
+impl Probe {
+    fn answer(&mut self, probe: &[u8]) -> [u8; 20] {
+        let packet = u16::from_le_bytes([probe[4], probe[5]]);
+        let sent = packet.wrapping_sub(self.packet);
+        let received = u16::try_from(self.received).unwrap_or(u16::MAX).min(sent);
+        *self = Self {
+            packet,
+            received: 0,
+        };
+        let lost = 100 * u32::from(sent - received) / u32::from(sent.max(1));
+        let mut p = [0u8; 20];
+        p[0] = PROBE_REPLY;
+        p[2] = 0x0d;
+        p[8..10].copy_from_slice(&probe[8..10]);
+        p[10..12].copy_from_slice(&sent.to_le_bytes());
+        p[12..14].copy_from_slice(&received.to_le_bytes());
+        p[14..16].copy_from_slice(&lost.to_le_bytes()[..2]);
+        p
+    }
+}
+
+/// How long a missing chunk holds back the ones after it.
+const RESEND_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The most missing chunks an acknowledgement lists.
+const MAX_MISSING: usize = 500;
+
+enum Slot {
+    Received(Vec<u8>),
+    Missing { since: Instant },
+}
+
+/// Puts media chunks back in order, and knows which ones are missing.
+#[derive(Default)]
+struct ChunkQueue {
+    /// Sequence number of the front of the queue.
+    next: u16,
+    slots: VecDeque<Slot>,
+}
+
+impl ChunkQueue {
+    /// Add a packet, unless it is a repeat.
+    fn push(&mut self, seq: u16, packet: Vec<u8>) {
+        let at = usize::from(seq.wrapping_sub(self.next));
+        // An old packet reads as more than half the range ahead.
+        if at > usize::from(u16::MAX / 2) {
+            return;
+        }
+        if at >= self.slots.len() {
+            let since = Instant::now();
+            self.slots.resize_with(at + 1, || Slot::Missing { since });
+        }
+        self.slots[at] = Slot::Received(packet);
+    }
+
+    /// The next packet in order, past the ones that are missing for too long.
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        loop {
+            if let Slot::Missing { since } = self.slots.front()?
+                && since.elapsed() < RESEND_TIMEOUT
+            {
+                return None;
+            }
+            self.next = self.next.wrapping_add(1);
+            if let Some(Slot::Received(packet)) = self.slots.pop_front() {
+                return Some(packet);
+            }
+        }
+    }
+
+    /// The highest sequence number received.
+    fn last(&self) -> u16 {
+        let waiting = u16::try_from(self.slots.len()).unwrap_or(u16::MAX);
+        self.next.wrapping_add(waiting).wrapping_sub(1)
+    }
+
+    /// The missing packets, counted from the last one received in order.
+    fn missing(&self) -> Vec<u16> {
+        (1..)
+            .zip(&self.slots)
+            .filter(|(_, slot)| matches!(slot, Slot::Missing { .. }))
+            .map(|(offset, _)| offset)
+            .take(MAX_MISSING)
+            .collect()
+    }
 }
 
 /// Reassembles video frames from media chunks.
@@ -1415,5 +1502,81 @@ mod tests {
         assert_eq!(&p[24..28], b"acct");
         let digest = Sha256::digest(b"tok");
         assert_eq!(&p[281..313], &digest[..]);
+    }
+
+    fn queued(seqs: &[u16]) -> ChunkQueue {
+        let mut queue = ChunkQueue::default();
+        for seq in seqs {
+            queue.push(*seq, seq.to_le_bytes().to_vec());
+        }
+        queue
+    }
+
+    fn popped(queue: &mut ChunkQueue) -> Vec<u16> {
+        std::iter::from_fn(|| queue.pop())
+            .map(|packet| u16::from_le_bytes([packet[0], packet[1]]))
+            .collect()
+    }
+
+    #[test]
+    fn chunks_wait_for_a_missing_one() {
+        let mut queue = queued(&[0, 1, 3, 4, 6]);
+        assert_eq!(popped(&mut queue), [0, 1]);
+        assert_eq!((queue.next, queue.last()), (2, 6));
+        assert_eq!(queue.missing(), [1, 4]);
+
+        queue.push(2, vec![2, 0]);
+        queue.push(3, vec![3, 0]);
+        queue.push(0, vec![0, 0]);
+        assert_eq!(popped(&mut queue), [2, 3, 4]);
+
+        std::thread::sleep(RESEND_TIMEOUT);
+        assert_eq!(popped(&mut queue), [6]);
+        assert_eq!(queue.missing(), Vec::<u16>::new());
+    }
+
+    #[test]
+    fn chunk_numbers_wrap() {
+        let mut queue = ChunkQueue {
+            next: u16::MAX,
+            ..ChunkQueue::default()
+        };
+        queue.push(0, vec![0, 0]);
+        assert_eq!(queue.missing(), [1]);
+        queue.push(u16::MAX, vec![0xff, 0xff]);
+        assert_eq!(popped(&mut queue), [u16::MAX, 0]);
+    }
+
+    #[test]
+    fn a_probe_is_echoed_with_the_loss() {
+        let mut probe = Probe {
+            packet: 10,
+            received: 15,
+        };
+        let mut packet = [0u8; 16];
+        packet[4] = 30;
+        packet[8..10].copy_from_slice(&[0x34, 0x12]);
+        let reply = probe.answer(&packet);
+        assert_eq!(
+            hex::encode(reply),
+            "0b000d0000000000341214000f00190000000000"
+        );
+        assert_eq!((probe.packet, probe.received), (30, 0));
+    }
+
+    #[test]
+    fn a_resent_chunk_reads_as_the_original() {
+        let mut packet = [0u8; 40];
+        packet[0] = 0x0c;
+        for (sent, kind) in [
+            (4, CHANNEL_AUDIO),
+            (6, CHANNEL_VIDEO),
+            (8, CHANNEL_VIDEO_DELTA),
+        ] {
+            packet[16] = sent;
+            assert_eq!(MediaChunk::parse(&packet).expect("chunk").kind, kind);
+        }
+        packet[16] = PARITY;
+        assert!(MediaChunk::parse(&packet).is_none());
     }
 }
