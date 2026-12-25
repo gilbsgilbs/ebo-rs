@@ -42,3 +42,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [profile.release]
 lto = "thin"
 strip = true
+
+[package.metadata.release]
+# The release workflow publishes when it sees the tag.
+publish = false
+pre-release-commit-message = "chore: release {{version}}"
+pre-release-replacements = [
+  { file = "custom_components/ebo_rs/manifest.json", search = '\d+\.\d+\.\d+', replace = "{{version}}", exactly = 2 },
+]

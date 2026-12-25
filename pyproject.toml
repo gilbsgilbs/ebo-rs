@@ -31,7 +31,6 @@ dev = [
   "pyturbojpeg",
 ]
 
-release = ["maturin[zig]", "twine"]
 
 [tool.maturin]
 bindings = "bin"

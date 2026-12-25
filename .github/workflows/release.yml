@@ -1,6 +1,6 @@
 name: Release
 
-# scripts/release.sh pushes the tag. A manual run only builds the packages.
+# `cargo release` pushes the tag. A manual run only builds the packages.
 on:
   push:
     tags: ["v*"]
@@ -10,26 +10,60 @@ permissions:
   contents: read
 
 jobs:
-  package:
+  wheel:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        machine: [x86_64, aarch64]
+        linux: [manylinux_2_17, musllinux_1_2]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: PyO3/maturin-action@v1.51.0
+        with:
+          target: ${{ matrix.machine }}
+          manylinux: ${{ matrix.linux }}
+          args: --release --locked --out dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pypi-${{ matrix.machine }}-${{ matrix.linux }}
+          path: dist
+
+  source:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
+      - run: cargo publish --locked --dry-run
+      - uses: PyO3/maturin-action@v1.51.0
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pypi-source
+          path: dist
+
+  # HACS installs this zip. Its component takes the program from PyPI.
+  component:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: 26
       - run: npm ci --prefix home-assistant/card
-      - run: rustup target add {x86_64,aarch64}-unknown-linux-{gnu,musl}
-      - run: scripts/package.sh
+      - run: npm run build --prefix home-assistant/card
+      - working-directory: custom_components/ebo_rs
+        run: |
+          jq '.requirements = ["ebo-rs==\(.version)"]' manifest.json >released.json
+          mv released.json manifest.json
+          zip -r "$GITHUB_WORKSPACE/ebo_rs.zip" .
       - uses: actions/upload-artifact@v7
         with:
-          name: dist
-          path: |
-            dist/pypi
-            dist/ebo_rs.zip
+          name: component
+          path: ebo_rs.zip
 
   crates-io:
-    needs: package
+    needs: [wheel, source, component]
     if: github.ref_type == 'tag' && !github.event.repository.private
     runs-on: ubuntu-latest
     environment: release
@@ -47,7 +81,7 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.login.outputs.token }}
 
   pypi:
-    needs: package
+    needs: [wheel, source, component]
     if: github.ref_type == 'tag' && !github.event.repository.private
     runs-on: ubuntu-latest
     environment: release
@@ -56,12 +90,11 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: dist
+          pattern: pypi-*
+          merge-multiple: true
+          path: dist
       - uses: pypa/gh-action-pypi-publish@v1.14.3
-        with:
-          packages-dir: pypi
 
-  # HACS installs the zip, whose component takes the program from PyPI.
   github:
     needs: pypi
     runs-on: ubuntu-latest
@@ -70,8 +103,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: dist
-      - run: gh release create "$TAG" --verify-tag --generate-notes ebo_rs.zip pypi/*
+          merge-multiple: true
+      - run: gh release create "$TAG" --verify-tag --generate-notes ./*.zip ./*.whl ./*.tar.gz
         env:
           TAG: ${{ github.ref_name }}
           GH_REPO: ${{ github.repository }}
