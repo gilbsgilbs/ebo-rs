@@ -23,10 +23,10 @@ anyhow = "1"
 base64 = "0.23"
 cfb-mode = "0.9"
 clap = { version = "4.6", features = ["derive", "env"] }
-dirs = "6"
+dirs = "7"
 getrandom = "0.4"
 hex = "0.4"
-if-addrs = "0.15"
+if-addrs = "0.16"
 image = { version = "0.25", default-features = false, features = ["png"] }
 qrcode = { version = "0.15", default-features = false, features = ["image"] }
 rpassword = "8"
