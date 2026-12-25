@@ -1,8 +1,8 @@
 # ebo-rs
 
 A standalone Rust client for the **Enabot EBO SE** robot. It speaks the LAN
-subset of the TUTK/Kalay protocol directly. After the first pairing, no phone,
-app, cloud account, internet access or external SDK is required.
+subset of the TUTK/Kalay protocol directly. The first pairing needs an Enabot
+account and internet access once. The ROLA app and external SDKs are not required.
 
 ```bash
 ebo status                       # battery
@@ -34,7 +34,7 @@ ebo wifi "My network" --png code.png
 | Fall arrest | No effect on the EBO SE. The robot stores the setting, and drives off a table |
 | Battery | Percentage, charging flag, voltage |
 | Wi-Fi change | A QR code that the robot scans |
-| First pairing | Needs the ROLA app once |
+| First pairing | [A script](docs/user-guide.md#set-up-a-new-robot) and a QR code that the robot scans. Needs an Enabot account and internet access once |
 
 ## Build
 
@@ -154,7 +154,7 @@ frame to frame to confirm that it moved.
 
 `ebo-rs` is for the EBO SE only. It speaks the protocol itself, so it runs on any Linux
 machine without a vendor library, an emulator or the cloud. Home Assistant gets a native
-integration with a card to drive the robot. Only the first pairing still needs the ROLA app.
+integration with a card to drive the robot. Only the first pairing needs Enabot's server.
 
 ## Legal
 
@@ -163,8 +163,8 @@ endorsed by Enabot or ThroughTek. *Enabot*, *EBO*, *ROLA*, *TUTK* and *Kalay*
 are trademarks of their respective owners. You must use it only with hardware
 you own and are authorized to access, and comply with your local laws and the
 vendors' terms. No vendor SDK, firmware or app code is included or
-redistributed. The [user guide](docs/user-guide.md) names the static strings that
-interoperability needs.
+redistributed. The source and the [user guide](docs/user-guide.md) name the static
+strings that interoperability needs.
 
 Copyright (C) 2026 ebo-rs contributors. Licensed under the GNU General Public License,
 version 3 or later, see [LICENSE](LICENSE).

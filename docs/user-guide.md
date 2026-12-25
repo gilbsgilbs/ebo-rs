@@ -15,12 +15,31 @@ needs `ffmpeg`.
 
 ## Set up a new robot
 
-**This is the one step that still needs the vendor.** The only pairing known to
-work goes through the ROLA app and an Enabot account, because the app gets the
-pairing key of an EBO SE from Enabot's server. Pairing one locally is untested.
+**This is the one step that needs the vendor.** The robot only accepts a pairing key
+from Enabot's server, so pairing needs an Enabot account, and a Wi-Fi network with
+internet access. Install [uv](https://docs.astral.sh/uv/), then:
 
-`ebo` then needs three values, which the app hands to its TUTK libraries every
-time it connects:
+1. Hold the reset button of the robot for five seconds. It restarts with all its lights
+   on. A reset makes its previous credentials invalid.
+2. Run the script, and answer its questions:
+
+   ```bash
+   uv run pairing/ebo_pair.py
+   ```
+
+3. Hold the QR code about 15 cm from the camera, until the script says that the robot is
+   paired.
+4. Save the configuration that the script prints as `ebo.toml`. It contains the
+   credentials of the robot, so keep it private.
+5. To move the robot to another network, for example one without internet access,
+   [change its Wi-Fi network](#change-the-wi-fi-network).
+
+The script is verified with the international region, `INT`. The Chinese one, `CN`, is
+untested.
+
+### Read the credentials of a paired robot
+
+The ROLA app hands three values to its TUTK libraries every time it connects:
 
 | Setting | Where the app passes it |
 |---------|-------------------------|
@@ -30,11 +49,10 @@ time it connects:
 
 They can be read with [Frida](https://frida.re) on a rooted phone, while the app
 opens the robot's live view. They survive a reboot and a change of Wi-Fi network.
-Pairing the robot again may change them.
 
 `ebo discover` asks the robot for the same values over the local network. The app
-only uses that service for the EBO S and the EBO Pro. On an EBO SE it is untested:
-a paired robot refuses the connection, and nobody has tried one after a reset.
+only uses that service for the EBO S and the EBO Pro. An EBO SE refuses the
+connection, even after a reset.
 
 ```bash
 ebo discover --user-id 350956 --save ebo.toml
@@ -89,11 +107,13 @@ ebo wifi "My network" --png code.png
 3. Press Enter. The robot leaves its network and starts scanning: its Wi-Fi
    indicator and its heart light are both on.
 4. Hold the code about 15 cm from the camera until the robot reacts.
-5. Set `robot_ip` in `ebo.toml` to the new address and run `ebo status`.
+5. Run `ebo status` from a machine that reaches the new network. On the same subnet,
+   remove `robot_ip` from `ebo.toml`, and `ebo` finds the robot. From another subnet, set
+   `robot_ip` to the new address, which the DHCP server of that network lists. A
+   reservation there keeps the address from changing.
 
 According to the app, the EBO SE supports 2.4 GHz and 5 GHz. If the robot joins
-neither network, hold its reset button for five seconds and pair it again with
-the app. Pairing may change the credentials.
+neither network, [pair it again](#set-up-a-new-robot).
 
 ### A network without internet access
 

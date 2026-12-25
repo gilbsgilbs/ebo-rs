@@ -20,12 +20,14 @@ Repository = "https://github.com/gilbsgilbs/ebo-rs"
 
 [dependency-groups]
 dev = [
-  "homeassistant>=2026.12", # brings httpx2, in the only version it accepts
+  "homeassistant>=2026.12", # brings httpx2 and cryptography, in the only versions it accepts
   "mypy",
   "pre-commit",
   "pytest",
   "pytest-playwright",
+  "questionary",
   "ruff",
+  "segno",
   # The camera component of Home Assistant imports these.
   "numpy",
   "pyturbojpeg",
@@ -43,7 +45,7 @@ package = false
 dev = { requires-python = ">=3.14.2" }
 
 [tool.ruff]
-namespace-packages = ["home-assistant/tests"]
+namespace-packages = ["home-assistant/tests", "pairing"]
 
 [tool.ruff.lint]
 select = ["ALL"]
@@ -57,6 +59,7 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 # Home Assistant defines the parameters of its entry points.
 "custom_components/*" = ["ARG001"]
+"pairing/ebo_pair.py" = ["T201"]
 # pytest reads asserts, and the name of a test says what it checks.
 "test_*.py" = ["D103", "S101"]
 
@@ -70,10 +73,10 @@ split-on-trailing-comma = false
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"
 pythonpath = "."
-testpaths = "home-assistant/tests"
+testpaths = ["home-assistant/tests", "pairing"]
 
 [tool.mypy]
 strict = true
 explicit_package_bases = true
 mypy_path = "home-assistant/tests"
-files = ["custom_components", "home-assistant"]
+files = ["custom_components", "home-assistant", "pairing"]

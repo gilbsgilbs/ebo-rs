@@ -347,7 +347,7 @@ values in Base64:
 | Mode | Used for | |
 |------|----------|---|
 | `m=1` | A paired robot changes network, after message 14 | V |
-| `m=2&k=<key>&r=<region>` | Pairing an EBO SE. The key comes from Enabot's server, the region is `INT` or `CN` in Base64 | A |
+| `m=2&k=<key>&r=<region>` | Pairing an EBO SE. The key comes from Enabot's server, the region is `INT` or `CN` in Base64 | V |
 | `m=0` | Pairing an EBO S or an EBO Pro. The robot then announces itself on UDP 9989 and hands out its credentials on TCP 9990 | A |
 
 ## What the robot contacts
