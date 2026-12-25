@@ -8,7 +8,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .coordinator import QUALITIES, RECORD_TIMERS, EboConfigEntry, EboCoordinator
+from .coordinator import QUALITIES, EboConfigEntry
 from .entity import EboEntity
 
 # By the robot's value of the setting.
@@ -23,11 +23,7 @@ async def async_setup_entry(
     """Set up the choices."""
     coordinator = entry.runtime_data
     async_add_entities(
-        [
-            EboNightVision(coordinator, "night"),
-            EboChoice(coordinator, "quality", QUALITIES),
-            EboChoice(coordinator, "record_timer", list(RECORD_TIMERS)),
-        ]
+        [EboNightVision(coordinator, "night"), EboQuality(coordinator, "quality")]
     )
 
 
@@ -49,17 +45,11 @@ class EboNightVision(EboEntity, SelectEntity):
         self.coordinator.send(f"action night-{option}")
 
 
-class EboChoice(EboEntity, RestoreEntity, SelectEntity):
-    """A choice that the coordinator holds under the same name."""
+class EboQuality(EboEntity, RestoreEntity, SelectEntity):
+    """The video quality, which the coordinator holds."""
 
     _attr_entity_category = EntityCategory.CONFIG
-
-    def __init__(
-        self, coordinator: EboCoordinator, key: str, options: list[str]
-    ) -> None:
-        """Initialize the entity."""
-        super().__init__(coordinator, key)
-        self._attr_options = options
+    _attr_options = QUALITIES
 
     @override
     async def async_added_to_hass(self) -> None:
@@ -73,10 +63,10 @@ class EboChoice(EboEntity, RestoreEntity, SelectEntity):
     @override
     def current_option(self) -> str:
         """Return the choice."""
-        return getattr(self.coordinator, self.translation_key)
+        return self.coordinator.quality
 
     @override
     async def async_select_option(self, option: str) -> None:
         """Change the choice."""
-        setattr(self.coordinator, self.translation_key, option)
+        self.coordinator.quality = option
         self.async_write_ha_state()

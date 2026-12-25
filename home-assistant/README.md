@@ -58,8 +58,8 @@ front of these names, as in `camera.living_room_ebo`. Adapt the examples below.
 | `button.ebo_stop` | Stop at once |
 | `button.ebo_shake`, `button.ebo_rush_forward` | Get a stuck robot free. It ignores them on its dock |
 | `switch.ebo_patrol` | Drives around the room by itself, see [Patrol](#patrol) |
-| `switch.ebo_record` | Records while it is on |
-| `select.ebo_recording_timer` | Ends every recording after this time. Without one, a recording ends after an hour |
+| `button.ebo_photo` | Saves a photo |
+| `switch.ebo_record` | Records while it is on, for an hour at most |
 | `select.ebo_night_vision` | Infrared light. *Auto* turns it on in the dark |
 | `select.ebo_video_quality` | See [Video quality](#video-quality) |
 | `number.ebo_speed` | How fast the robot moves, from 0 to 100% |
@@ -75,8 +75,9 @@ made with another client in the meantime shows after the next connection.
 
 ### The card
 
-The integration comes with a dashboard card: the live video with a joystick and
-two sound buttons over it. Add the **EBO** card from the card picker, or in YAML:
+The integration comes with a dashboard card: the live video with a joystick over it,
+and buttons for sound, fullscreen, docking, photos and recordings. Add the **EBO** card
+from the card picker, or in YAML:
 
 ```yaml
 type: custom:ebo-card
@@ -90,10 +91,18 @@ released, and by itself after 0.4 seconds if the browser goes silent.
 The picture does not wait for the sound, so the sound can be up to half a second
 behind it. Other cards keep both together, at the expense of a later picture.
 
-Both buttons are crossed out while they are off. The loudspeaker button turns the
+Both sound buttons are crossed out while they are off. The loudspeaker button turns the
 robot's sound on and off in this browser. The microphone button plays your voice on
 the robot until you press it again. Browsers only offer the microphone to pages
 served over HTTPS, so the button is missing otherwise.
+
+The fullscreen button is missing on iPhones, which only allow fullscreen for videos.
+Place the card in a sections or panel view: a masonry view moves its cards when the
+screen turns, which ends fullscreen.
+
+The house button docks the robot, or undocks it while it charges. The arrows in the
+corner move the joystick to the other side, for the left hand. Each browser remembers
+its own side.
 
 After installing or updating, reload every open page, and close the companion app
 completely. Restarting Home Assistant does not reload them. Until then they keep the
@@ -136,24 +145,9 @@ answer its requests to UDP port 123 with a time server of your own.
 
 ### Photos and recordings
 
-`switch.ebo_record` saves a recording with sound to `ebo/` in the first media
-directory, `/media` by default. Changing the picture size during a recording, which
-the *High* quality does, spoils the rest of it.
-
-Home Assistant's own action saves a photo. As a dashboard button:
-
-```yaml
-type: button
-name: Photo
-icon: mdi:camera
-tap_action:
-  action: perform-action
-  perform_action: camera.snapshot
-  target:
-    entity_id: camera.ebo
-  data:
-    filename: "/media/ebo/{{ now().strftime('%Y-%m-%d %H.%M.%S') }}.jpg"
-```
+`button.ebo_photo` and `switch.ebo_record` save to `ebo/` in the first media directory,
+`/media` by default. Recordings have sound. Changing the picture size during a
+recording, which the *High* quality does, spoils the rest of it.
 
 Both appear under *Media* in the sidebar. `/media` is a directory inside the
 container, so mount a volume there, or updating the container deletes them. Do not

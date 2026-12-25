@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-from pathlib import Path
 import signal
 from typing import Any, override
 
@@ -10,10 +9,8 @@ from homeassistant.components.switch import SwitchEntity
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN
-from .coordinator import PATROL, RECORD_TIMERS, EboConfigEntry, EboCoordinator
+from .coordinator import PATROL, EboConfigEntry, EboCoordinator
 from .entity import EboEntity
 
 _LOGGER = logging.getLogger(__name__)
@@ -25,9 +22,10 @@ SETTINGS = {
     "fall": "control-fallarrest",
 }
 
-# Fragments keep the file readable if Home Assistant stops while it records.
+# Fragments keep the file readable if Home Assistant stops while it records, and the
+# limit of an hour keeps a forgotten recording from filling the disk.
 RECORD = (
-    "ffmpeg -v fatal -i {} -t {} -c copy -bsf:a aac_adtstoasc"
+    "ffmpeg -v fatal -i {} -t 3600 -c copy -bsf:a aac_adtstoasc"
     " -movflags frag_keyframe+delay_moov"
 )
 
@@ -118,15 +116,9 @@ class EboRecorder(EboEntity, SwitchEntity):
 
     async def _record(self) -> None:
         try:
-            media = next(iter(self.hass.config.media_dirs.values()))
-            name = dt_util.now().strftime("%Y-%m-%d %H.%M.%S.mp4")
-            path = Path(media, DOMAIN, name)
-            await self.hass.async_add_executor_job(
-                lambda: path.parent.mkdir(parents=True, exist_ok=True)
-            )
-            seconds = RECORD_TIMERS[self.coordinator.record_timer]
+            path = await self.coordinator.async_media_path(".mp4")
             ffmpeg = await asyncio.create_subprocess_exec(
-                *RECORD.format(self.coordinator.stream_source, seconds).split(),
+                *RECORD.format(self.coordinator.stream_source).split(),
                 path,
                 stdin=asyncio.subprocess.DEVNULL,
             )

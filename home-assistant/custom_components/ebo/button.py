@@ -1,11 +1,15 @@
-"""Docking and driving buttons of the EBO SE."""
+"""Docking, driving and photo buttons of the EBO SE."""
 
 from typing import override
 
 from homeassistant.components.button import ButtonEntity
+from homeassistant.components.camera import DOMAIN as CAMERA_DOMAIN
+from homeassistant.components.camera import async_get_image
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
+from .const import DOMAIN
 from .coordinator import EboConfigEntry
 from .entity import EboEntity
 
@@ -28,7 +32,13 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up the buttons."""
-    async_add_entities(EboButton(entry.runtime_data, key) for key in COMMANDS)
+    coordinator = entry.runtime_data
+    async_add_entities(
+        [
+            EboPhoto(coordinator, "photo"),
+            *(EboButton(coordinator, key) for key in COMMANDS),
+        ]
+    )
 
 
 class EboButton(EboEntity, ButtonEntity):
@@ -38,3 +48,17 @@ class EboButton(EboEntity, ButtonEntity):
     async def async_press(self) -> None:
         """Send the command."""
         self.coordinator.send(COMMANDS[self.translation_key])
+
+
+class EboPhoto(EboEntity, ButtonEntity):
+    """Saves a picture of the video into Home Assistant's media."""
+
+    @override
+    async def async_press(self) -> None:
+        """Save a picture."""
+        camera = er.async_get(self.hass).async_get_entity_id(
+            CAMERA_DOMAIN, DOMAIN, f"{self.coordinator.config_entry.entry_id}_camera"
+        )
+        image = await async_get_image(self.hass, camera)
+        path = await self.coordinator.async_media_path(".jpg")
+        await self.hass.async_add_executor_job(path.write_bytes, image.content)

@@ -5,6 +5,7 @@ from contextlib import suppress
 import fcntl
 import logging
 import os
+from pathlib import Path
 import random
 import re
 
@@ -12,6 +13,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 
@@ -71,16 +73,6 @@ SETTINGS = (
 
 QUALITIES = ["auto", "high", "medium", "low"]
 
-# Seconds. Without a timer, a forgotten recording must not fill the disk.
-RECORD_TIMERS = {
-    "off": 3600,
-    "30s": 30,
-    "1min": 60,
-    "5min": 300,
-    "15min": 900,
-    "30min": 1800,
-}
-
 # These match what `stream_cmd` in src/main.rs logs.
 _BATTERY_LINE = re.compile(r"battery (\d+)% charge=(\d+)")
 _PARAM_LINE = re.compile(r": ([a-z_]+-[a-z_]+) = (-?[\d.]+)$")
@@ -102,7 +94,6 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
 
     config_entry: EboConfigEntry
     stream_source: str
-    record_timer = "off"
 
     def __init__(self, hass: HomeAssistant, entry: EboConfigEntry) -> None:
         """Initialize the coordinator."""
@@ -147,6 +138,16 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
             *DECODE, stdin=asyncio.subprocess.PIPE, stdout=self._speaker
         )
         return ffmpeg.stdin
+
+    async def async_media_path(self, suffix: str) -> Path:
+        """Return where to save a photo or a recording that starts now."""
+        media = next(iter(self.hass.config.media_dirs.values()))
+        name = dt_util.now().strftime("%Y-%m-%d %H.%M.%S")
+        path = Path(media, DOMAIN, name + suffix)
+        await self.hass.async_add_executor_job(
+            lambda: path.parent.mkdir(parents=True, exist_ok=True)
+        )
+        return path
 
     def check_connected(self) -> None:
         """Raise an error unless the robot is connected."""

@@ -1,6 +1,7 @@
 {
   "entity": {
     "button": {
+      "photo": { "default": "mdi:camera" },
       "dock": { "default": "mdi:home-import-outline" },
       "undock": { "default": "mdi:home-export-outline" },
       "shake": { "default": "mdi:vibrate" },
@@ -18,8 +19,7 @@
     },
     "select": {
       "night": { "default": "mdi:weather-night" },
-      "quality": { "default": "mdi:quality-high" },
-      "record_timer": { "default": "mdi:timer-outline" }
+      "quality": { "default": "mdi:quality-high" }
     },
     "switch": {
       "record": { "default": "mdi:record-rec" },
