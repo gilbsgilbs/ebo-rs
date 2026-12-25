@@ -30,7 +30,7 @@ const RDT_KEEPALIVE: Duration = Duration::from_secs(1);
 /// reported as not delivered, and how many unacknowledged frames are allowed
 /// before the client says the control channel is being ignored.
 const ACK_TIMEOUT: Duration = Duration::from_secs(2);
-const UNACKED_CONTROL_WARN: u64 = 8;
+const UNACKED_CONTROL_WARN: usize = 8;
 
 /// `dock` is a repeated command rather than a single one, matching the app.
 const DOCK_FRAMES: u32 = 5;
@@ -536,6 +536,7 @@ impl Robot {
             self.last_rdt_keepalive = now;
             self.rdt.hello().await?;
         }
+        self.rdt.resend().await?;
         self.av.resend_start_if_no_video().await?;
         self.warn_if_control_is_ignored();
         match self.speaker.step(now).await? {

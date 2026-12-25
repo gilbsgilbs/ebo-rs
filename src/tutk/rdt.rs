@@ -6,7 +6,10 @@
 //! header optionally followed by a payload:
 //!
 //! * `0x01` heartbeat/connection, acknowledged with `0x41`;
-//! * `0x02` data, acknowledged with `0x46`.
+//! * `0x02` data, acknowledged with `0x46`, or with `0x45` after a gap.
+//!
+//! The robot executes data strictly in order: after a lost packet it executes
+//! nothing until that packet arrives, so [`RdtChannel::resend`] must run regularly.
 //!
 //! Both types are direction-independent. The robot accepts data sent as `0x46`
 //! at the transport level and then discards it without acknowledgement, so
@@ -15,8 +18,11 @@
 //! `IOTC_Session_Channel_ON` only flips a local flag, so opening the
 //! channel is just a matter of using IOTC channel 1.
 
+use std::collections::VecDeque;
+use std::ops::RangeInclusive;
+
 use anyhow::{Context, Result};
-use tokio::time::{Duration, timeout};
+use tokio::time::{Duration, Instant, timeout};
 
 use super::iotc::{CHANNEL_RDT, IotcReceiver, IotcSender};
 
@@ -28,10 +34,59 @@ const TYPE_HEARTBEAT: u8 = 0x01;
 const TYPE_DATA: u8 = 0x02;
 /// Acknowledgement of [`TYPE_HEARTBEAT`].
 const ACK_HEARTBEAT: u8 = 0x41;
-/// Acknowledgement of [`TYPE_DATA`].
+/// Acknowledgement of [`TYPE_DATA`] up to a sequence number.
 const ACK_DATA: u8 = 0x46;
+/// The same, followed by the ranges received after a gap.
+const ACK_GAP: u8 = 0x45;
 
-/// A best-effort `RDT` channel for `MAVLink` control/status.
+const RESEND_AFTER: Duration = Duration::from_millis(200);
+/// How many packets are resent at once.
+const RESEND_WINDOW: usize = 32;
+
+/// The data that the robot has not acknowledged.
+#[derive(Default)]
+struct Unacknowledged {
+    /// Sequence number, time of the last transmission, packet.
+    packets: VecDeque<(u64, Instant, Vec<u8>)>,
+}
+
+impl Unacknowledged {
+    /// Forget what arrived: everything before `next`, and the `later` ranges.
+    fn acknowledge(&mut self, next: u64, later: &[RangeInclusive<u64>]) {
+        self.packets
+            .retain(|(seq, ..)| *seq >= next && !later.iter().any(|range| range.contains(seq)));
+    }
+
+    /// The packets to send again.
+    fn due(&mut self, now: Instant) -> impl Iterator<Item = &[u8]> {
+        self.packets
+            .iter_mut()
+            .take(RESEND_WINDOW)
+            .filter(move |(_, sent, _)| now.duration_since(*sent) >= RESEND_AFTER)
+            .map(move |(_, sent, packet)| {
+                *sent = now;
+                packet.as_slice()
+            })
+    }
+}
+
+/// The ranges in the payload of [`ACK_GAP`]: their number at offset 4, then the first
+/// and the last sequence number of each.
+fn ranges(payload: &[u8]) -> Vec<RangeInclusive<u64>> {
+    let number = |bytes: &[u8]| bytes.iter().rev().fold(0, |n, b| n << 8 | u64::from(*b));
+    let Some((head, ranges)) = payload.split_at_checked(8) else {
+        return Vec::new();
+    };
+    let count = usize::try_from(number(&head[4..])).unwrap_or(usize::MAX);
+    let (ranges, _) = ranges.as_chunks::<16>();
+    ranges
+        .iter()
+        .take(count)
+        .map(|range| number(&range[..8])..=number(&range[8..]))
+        .collect()
+}
+
+/// An `RDT` channel for `MAVLink` control/status.
 pub struct RdtChannel {
     sender: IotcSender,
     rx: IotcReceiver,
@@ -40,7 +95,7 @@ pub struct RdtChannel {
     /// 1..=253 when the channel is created.
     local_id: u8,
     peer_id: u8,
-    sent: u64,
+    unacknowledged: Unacknowledged,
     acked: u64,
 }
 
@@ -91,7 +146,7 @@ impl RdtChannel {
             seq: 0,
             local_id,
             peer_id,
-            sent: 0,
+            unacknowledged: Unacknowledged::default(),
             acked: 0,
         })
     }
@@ -116,19 +171,33 @@ impl RdtChannel {
         header[17] = self.peer_id;
         let mut packet = header;
         packet.extend_from_slice(payload);
-        self.sent = self.sent.saturating_add(1);
-        self.sender.send_plain(CHANNEL_RDT, &packet).await
+        self.sender.send_plain(CHANNEL_RDT, &packet).await?;
+        self.unacknowledged
+            .packets
+            .push_back((self.seq - 1, Instant::now(), packet));
+        Ok(())
+    }
+
+    /// Send the data again that the robot has not acknowledged in time.
+    ///
+    /// # Errors
+    /// Returns an error if the underlying IOTC write fails.
+    pub async fn resend(&mut self) -> Result<()> {
+        for packet in self.unacknowledged.due(Instant::now()) {
+            tracing::debug!("resending a control packet");
+            self.sender.send_plain(CHANNEL_RDT, packet).await?;
+        }
+        Ok(())
     }
 
     /// Data packets sent that the robot has not acknowledged. Briefly non-zero
-    /// after each command; permanently equal to `sent` means the robot is
-    /// discarding them.
+    /// after each command.
     #[must_use]
-    pub fn unacknowledged(&self) -> u64 {
-        self.sent.saturating_sub(self.acked)
+    pub fn unacknowledged(&self) -> usize {
+        self.unacknowledged.packets.len()
     }
 
-    /// Data packets the robot has acknowledged.
+    /// Data packets that the robot has acknowledged without a gap.
     #[must_use]
     pub fn acknowledged(&self) -> u64 {
         self.acked
@@ -186,8 +255,14 @@ impl RdtChannel {
                 self.ack(&hdr).await?;
                 Ok(None)
             }
-            ACK_DATA => {
-                self.acked = self.acked.saturating_add(1);
+            ACK_DATA | ACK_GAP => {
+                // The number before the first packet stands for none at all.
+                let next = hdr.seq.wrapping_add(1);
+                if next <= self.seq {
+                    self.acked = self.acked.max(next);
+                }
+                let later = ranges(&packet[HEADER_LEN..HEADER_LEN + hdr.len]);
+                self.unacknowledged.acknowledge(self.acked, &later);
                 Ok(None)
             }
             _ => Ok(None), // 0x41 and anything else: nothing to do
@@ -259,6 +334,29 @@ mod tests {
         assert_ne!(TYPE_DATA, ACK_DATA);
         let header = make_header(TYPE_DATA, 3, 0, 1);
         assert_eq!(header[4], 0x02, "client data must be type 0x02");
+    }
+
+    /// Packets 87 and 92 are missing, as the robot reports it after 86.
+    #[test]
+    fn only_missing_packets_are_resent() {
+        let mut gap = vec![0, 0, 0, 0, 2, 0, 0, 0];
+        for number in [88_u64, 91, 93, 95] {
+            gap.extend(number.to_le_bytes());
+        }
+        gap.resize(72, 0);
+        assert_eq!(ranges(&gap), [88..=91, 93..=95]);
+        assert_eq!(ranges(&[]), []);
+
+        let sent = Instant::now();
+        let mut data = Unacknowledged::default();
+        for seq in 80..=95 {
+            data.packets.push_back((u64::from(seq), sent, vec![seq]));
+        }
+        data.acknowledge(87, &ranges(&gap));
+        assert_eq!(data.due(sent).count(), 0, "too early");
+        let later = sent + RESEND_AFTER;
+        assert_eq!(data.due(later).collect::<Vec<_>>(), [[87], [92]]);
+        assert_eq!(data.due(later).count(), 0, "just sent");
     }
 
     #[test]

@@ -27,7 +27,7 @@ CHARGING = "charging"
 
 RETRY_AFTER = 10
 # The robot reports its battery every second.
-SILENCE_LIMIT = 60
+SILENCE_LIMIT = 30
 QUIT_TIMEOUT = 5
 # go2rtc reopens the video for every still image.
 FILM_AFTER_LAST_VIEWER = 15
@@ -222,21 +222,22 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
     async def _read_status(self, output: asyncio.StreamReader) -> str:
         reason = "ebo stopped"
         settings = cycle(SETTINGS)
-        while True:
-            async with asyncio.timeout(SILENCE_LIMIT):
-                line = (await output.readline()).decode(errors="replace").strip()
-                if not line and output.at_eof():
-                    return reason
-            _LOGGER.debug("< %s", line)
-            if status := parse_status(line):
-                self.async_set_updated_data(self.data | status)
-                if BATTERY in status and (unread := set(SETTINGS) - self.data.keys()):
-                    self._write(f"read {next(s for s in settings if s in unread)}")
-                elif BATTERY in status and self.data[PATROL]:
-                    # The robot does not say when it ends.
-                    self._write(f"read {PATROL}")
-            elif line and " INFO " not in line:
-                reason = line
+        async with asyncio.timeout(SILENCE_LIMIT) as limit:
+            while line := (await output.readline()).decode(errors="replace"):
+                line = line.strip()
+                _LOGGER.debug("< %s", line)
+                if status := parse_status(line):
+                    limit.reschedule(self.hass.loop.time() + SILENCE_LIMIT)
+                    self.async_set_updated_data(self.data | status)
+                    unread = set(SETTINGS) - self.data.keys()
+                    if BATTERY in status and unread:
+                        self._write(f"read {next(s for s in settings if s in unread)}")
+                    elif BATTERY in status and self.data[PATROL]:
+                        # The robot does not say when it ends.
+                        self._write(f"read {PATROL}")
+                elif line and " INFO " not in line:
+                    reason = line
+        return reason
 
     async def _relay_video(self, video: int, sound: int) -> None:
         """Send the video and the sound to the viewers."""

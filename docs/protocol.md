@@ -162,11 +162,17 @@ A 20-byte header with the magic `5a 97 c2 f1`, on IOTC channel 1.
 | Type | Meaning |
 |------|---------|
 | `0x01`, `0x41` | Hello and its acknowledgement. Byte 17 is the sender's instance id |
-| `0x02`, `0x46` | Data and its acknowledgement |
+| `0x02`, `0x46` | Data and its acknowledgement, up to that sequence number |
+| `0x45` | Acknowledgement after a gap |
 
 Data must carry the **receiver's** instance id in byte 17. The robot announces its
 id in its hello, and silently discards data without it. It also discards data sent
 as type `0x46`.
+
+The robot executes data in order. After a lost packet it executes nothing until that packet
+arrives, and answers with `0x45`: the header has the last sequence number before the gap,
+and the payload the number of ranges received after it as `u32` at 4, then the first and the
+last number of each as `u64`.
 
 ## MAVLink
 
