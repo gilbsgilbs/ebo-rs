@@ -1,7 +1,7 @@
 move:
   target:
     entity:
-      integration: ebo
+      integration: ebo_rs
       domain: camera
   fields:
     forward:

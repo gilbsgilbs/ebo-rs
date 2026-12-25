@@ -143,7 +143,7 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
         """Return where to save a photo or a recording that starts now."""
         media = next(iter(self.hass.config.media_dirs.values()))
         name = dt_util.now().strftime("%Y-%m-%d %H.%M.%S")
-        path = Path(media, DOMAIN, name + suffix)
+        path = Path(media, "ebo", name + suffix)
         await self.hass.async_add_executor_job(
             lambda: path.parent.mkdir(parents=True, exist_ok=True)
         )

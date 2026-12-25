@@ -5,7 +5,7 @@
 const INTERVAL_MS = 50;
 const MOVE_MS = 400;
 const DEAD_ZONE = 0.12;
-const LEFT_HANDED = "ebo-left-handed";
+const LEFT_HANDED = "ebo-rs-left-handed";
 const KEYS = { ArrowUp: [0, 1], ArrowDown: [0, -1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] };
 
 /** The first element with this name, inside shadow roots too. */
@@ -47,7 +47,7 @@ function unsynchronized(connection) {
 
 class EboCard extends HTMLElement {
   static getStubConfig(hass) {
-    const entity = Object.values(hass.entities).find((e) => e.platform === "ebo" && e.entity_id.startsWith("camera."));
+    const entity = Object.values(hass.entities).find((e) => e.platform === "ebo_rs" && e.entity_id.startsWith("camera."));
     return { entity: entity?.entity_id };
   }
 
@@ -222,7 +222,7 @@ class EboCard extends HTMLElement {
           recorder.ondataavailable = ({ data }) => connection.socket.send(new Blob([Uint8Array.of(handler_id), data]));
           recorder.start(100);
         },
-        { type: "ebo/talk", entity_id: this._config.entity },
+        { type: "ebo_rs/talk", entity_id: this._config.entity },
         { resubscribe: false },
       );
       this._stopTalking = () => {
@@ -302,10 +302,10 @@ class EboCard extends HTMLElement {
 
   _move(forward, turn, duration) {
     const data = { forward: Number(forward.toFixed(2)), turn: Number(turn.toFixed(2)), duration };
-    return this._hass.callService("ebo", "move", data, { entity_id: this._config.entity });
+    return this._hass.callService("ebo_rs", "move", data, { entity_id: this._config.entity });
   }
 }
 
-customElements.define("ebo-card", EboCard);
+customElements.define("ebo-rs-card", EboCard);
 window.customCards = window.customCards || [];
-window.customCards.push({ type: "ebo-card", name: "EBO", description: "The robot's live video and a joystick" });
+window.customCards.push({ type: "ebo-rs-card", name: "EBO", description: "The robot's live video and a joystick" });

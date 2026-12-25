@@ -1,12 +1,12 @@
-"""Run in the Home Assistant image, from this directory:
+"""Run in the Home Assistant image, from the root of the repository:
 
 docker run --rm -v "$PWD":/src:ro -e PYTHONPATH=/src --entrypoint python3 \
-  ghcr.io/home-assistant/home-assistant:stable -B /src/test_component.py
+  ghcr.io/home-assistant/home-assistant:stable -B /src/home-assistant/test_component.py
 """
 
 import unittest
 
-from custom_components.ebo.coordinator import parse_status
+from custom_components.ebo_rs.coordinator import parse_status
 
 
 class ParseStatus(unittest.TestCase):

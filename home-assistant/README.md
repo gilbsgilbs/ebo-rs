@@ -1,11 +1,10 @@
 # Home Assistant
 
-`custom_components/ebo` adds the robot to Home Assistant: live video with sound,
-a joystick and a talk button, its battery, its settings, and actions for
-automations. The component runs `ebo stream` as a child process and talks to it
-over stdin, stdout and stderr. The `ebo` executable reaches Home Assistant as a
-Python wheel, which Home Assistant installs because the component's
-`manifest.json` names it.
+The `ebo_rs` integration, in `custom_components` at the root of the repository, adds the
+robot to Home Assistant: live video with sound, a joystick and a talk button, its battery,
+its settings, and actions for automations. It runs `ebo stream` as a child process and
+talks to it over stdin, stdout and stderr. The `ebo` executable reaches Home Assistant as
+a Python wheel, which Home Assistant installs because `manifest.json` names it.
 
 Tested with the Home Assistant 2026.12.3 container on x86-64, with `/config` as
 the configuration directory.
@@ -20,7 +19,7 @@ the configuration directory.
    docker run --rm -v "$PWD":/src -w /src rust:alpine sh -c \
      'apk add -q musl-dev maturin &&
       maturin build --release --locked --compatibility musllinux_1_2 \
-        --target-dir /tmp/target --out home-assistant/custom_components/ebo'
+        --target-dir /tmp/target --out custom_components/ebo_rs'
    ```
 
 2. Select H.264, which every browser plays. The robot remembers it:
@@ -29,8 +28,8 @@ the configuration directory.
    ebo codec set h264
    ```
 
-3. Copy the `custom_components/ebo` folder of this directory to
-   `/config/custom_components/ebo`, and `ebo.toml` to `/config/ebo.toml`. The
+3. Copy the `custom_components/ebo_rs` folder of the repository to
+   `/config/custom_components/ebo_rs`, and `ebo.toml` to `/config/ebo.toml`. The
    [user guide](../docs/user-guide.md) explains how to get that file. Set
    `robot_ip` in it to the address Home Assistant reaches the robot at.
 
@@ -80,7 +79,7 @@ and buttons for sound, fullscreen, docking, photos and recordings. Add the **EBO
 from the card picker, or in YAML:
 
 ```yaml
-type: custom:ebo-card
+type: custom:ebo-rs-card
 entity: camera.ebo
 ```
 
@@ -108,7 +107,7 @@ After installing or updating, reload every open page, and close the companion ap
 completely. Restarting Home Assistant does not reload them. Until then they keep the
 previous card, or show *Configuration error* in its place.
 
-### The `ebo.move` action
+### The `ebo_rs.move` action
 
 | Field | Range | Default |
 |-------|-------|---------|
@@ -117,7 +116,7 @@ previous card, or show *Configuration error* in its place.
 | `duration` | 50 to 5000 ms | 400 |
 
 ```yaml
-action: ebo.move
+action: ebo_rs.move
 target:
   entity_id: camera.ebo
 data:
@@ -254,7 +253,7 @@ Log what `ebo` prints and what the component sends:
 ```yaml
 logger:
   logs:
-    custom_components.ebo: debug
+    custom_components.ebo_rs: debug
 ```
 
 `ebo` is also available inside the container, with the same configuration:

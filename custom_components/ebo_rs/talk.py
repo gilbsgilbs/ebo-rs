@@ -18,7 +18,7 @@ from .coordinator import EboConfigEntry
 
 @websocket_api.websocket_command(
     {
-        probatio.Required("type"): "ebo/talk",
+        probatio.Required("type"): f"{DOMAIN}/talk",
         probatio.Required("entity_id"): cv.entity_id,
     }
 )

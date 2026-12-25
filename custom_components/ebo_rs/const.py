@@ -1,3 +1,3 @@
 """Constants for the EBO SE integration."""
 
-DOMAIN = "ebo"
+DOMAIN = "ebo_rs"

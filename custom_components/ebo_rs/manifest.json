@@ -1,5 +1,5 @@
 {
-  "domain": "ebo",
+  "domain": "ebo_rs",
   "name": "Enabot EBO SE",
   "codeowners": [],
   "config_flow": true,
@@ -7,7 +7,7 @@
   "integration_type": "device",
   "iot_class": "local_push",
   "requirements": [
-    "ebo-rs @ file:///config/custom_components/ebo/ebo_rs-0.1.0-py3-none-musllinux_1_2_x86_64.whl"
+    "ebo-rs @ file:///config/custom_components/ebo_rs/ebo_rs-0.1.0-py3-none-musllinux_1_2_x86_64.whl"
   ],
   "version": "0.1.0"
 }

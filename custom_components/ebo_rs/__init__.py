@@ -29,7 +29,7 @@ PLATFORMS = [
     Platform.SWITCH,
 ]
 
-CARD = "ebo-card.js"
+CARD = "ebo-rs-card.js"
 
 _AXIS = probatio.All(probatio.Coerce(float), probatio.Range(min=-1, max=1))
 _DURATION = probatio.All(probatio.Coerce(int), probatio.Range(min=50, max=5000))
