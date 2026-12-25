@@ -26,6 +26,9 @@ const TICK: Duration = Duration::from_millis(50);
 const AV_KEEPALIVE: Duration = Duration::from_secs(10);
 const RDT_KEEPALIVE: Duration = Duration::from_secs(1);
 
+/// The robot turns its camera off after about a second without a session.
+const CAMERA_OFF: Duration = Duration::from_secs(2);
+
 /// How long a command waits for the robot's acknowledgement before it is
 /// reported as not delivered, and how many unacknowledged frames are allowed
 /// before the client says the control channel is being ignored.
@@ -77,8 +80,9 @@ pub enum Command {
     /// Play sound on the robot's speaker: headerless G.711 A-law, 8 kHz mono.
     /// Reports one `CommandDone` once everything queued has played.
     Say(Vec<u8>),
-    /// Start or stop the robot's video feed, keeping the session. Reports no
-    /// `CommandDone`, like [`Command::Audio`].
+    /// Start or stop the robot's video feed. Stopping it opens a new session, as
+    /// the camera stays on for the rest of this one. Reports no `CommandDone`, like
+    /// [`Command::Audio`].
     Video(bool),
     /// Set the video quality. [`Level::Auto`] keeps the video on time. Reports no
     /// `CommandDone`, like [`Command::Audio`].
@@ -293,6 +297,7 @@ fn save_address(path: &Path, address: SocketAddr) -> std::io::Result<()> {
 
 /// A connected robot.
 pub struct Robot {
+    cfg: Config,
     av: AvSession,
     rdt: RdtChannel,
     speaker: Speaker,
@@ -309,6 +314,7 @@ pub struct Robot {
 
 impl Robot {
     /// Connect to the robot and start the AV and RDT channels.
+    /// [`Command::Video`] starts the video.
     ///
     /// # Errors
     /// Returns an error if the IOTC, AV, or RDT setup fails, or if the
@@ -361,6 +367,7 @@ impl Robot {
         let now = Instant::now();
         Ok((
             Self {
+                cfg: cfg.clone(),
                 av,
                 rdt,
                 speaker: Speaker::new(sender, speaker_rx),
@@ -658,6 +665,12 @@ impl Robot {
             }
             Command::Video(on) => {
                 self.av.video(on).await?;
+                if !on {
+                    self.av.stop().await?;
+                    tokio::time::sleep(CAMERA_OFF).await;
+                    let (robot, _) = Self::connect(&self.cfg).await?;
+                    (self.av, self.rdt, self.speaker) = (robot.av, robot.rdt, robot.speaker);
+                }
                 return Ok(None);
             }
             Command::Quality(level) => {

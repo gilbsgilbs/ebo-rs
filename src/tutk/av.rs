@@ -410,15 +410,14 @@ pub struct AvSession {
 }
 
 impl AvSession {
-    /// Log in and send the EBO stream-start `IOCtrl` sequence.
+    /// Log in. [`Self::video`] starts the streams.
     ///
     /// `start_token` is the optional 1016-byte `0x9930` payload. Passing
     /// `None` skips that message, which is the preferred mode when the robot
     /// does not require cloud authorization.
     ///
     /// # Errors
-    /// Returns an error if the AV login times out or the stream-start
-    /// `IOCtrl` messages cannot be sent.
+    /// Returns an error if the AV login times out.
     pub async fn start(
         sender: IotcSender,
         mut rx: IotcReceiver,
@@ -427,7 +426,7 @@ impl AvSession {
         start_token: Option<&[u8]>,
     ) -> Result<Self> {
         av_login(&sender, &mut rx, identity, token).await?;
-        let mut session = Self {
+        let session = Self {
             sender,
             rx,
             av_seq: 3,
@@ -442,7 +441,7 @@ impl AvSession {
             start_sent_at: Instant::now(),
             start_attempts: 0,
             audio_wanted: true,
-            feed: VideoFeed::Starting,
+            feed: VideoFeed::Off,
             stats: StreamStats::default(),
             reported_no_video: false,
         };
@@ -450,7 +449,7 @@ impl AvSession {
         // first avSendIOCtrl; the robot drops the start sequence if it arrives
         // immediately after 0x2100.
         tokio::time::sleep(Duration::from_millis(200)).await;
-        session.send_start_sequence().await?;
+        session.send_av_heartbeat().await?;
         Ok(session)
     }
 

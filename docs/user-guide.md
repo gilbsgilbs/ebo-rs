@@ -192,7 +192,7 @@ ebo stream > /tmp/ebo.h265
 move <forward> <turn> [milliseconds]   # both axes in -1..=1, negatives allowed
 action <name>
 audio on|off                           # start or stop the robot's microphone feed
-video on|off                           # start or stop the camera, keeping the session
+video on|off                           # start or stop the camera
 set <parameter> <0-100>                # control-speed, audio-call_volume or audio-volume
 read <parameter>                       # log a stored setting, see protocol.md
 quality auto|high|medium|low           # auto lowers it while the video arrives late

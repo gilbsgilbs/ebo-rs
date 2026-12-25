@@ -184,6 +184,7 @@ async fn main() -> Result<()> {
     let cfg = Config::load(config_path)?;
     tracing::info!("connecting: {}", cfg.summary());
     let (mut robot, commands) = Robot::connect(&cfg).await?;
+    commands.send(Command::Video(true)).await?;
 
     let result = match task {
         Task::Status => status_cmd(&mut robot).await,

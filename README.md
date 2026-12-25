@@ -74,6 +74,7 @@ use ebo_rs::robot::{Action, Command, Event, Robot};
 
 let cfg = Config::load(None)?;                      // reads ebo.toml
 let (mut robot, commands) = Robot::connect(&cfg).await?;
+commands.send(Command::Video(true)).await?;
 commands.send(Command::Action(Action::EyesOn)).await?;
 loop {
     match robot.next_event().await? {

@@ -3,6 +3,7 @@
 from collections.abc import Callable
 
 from playwright.sync_api import Page, expect
+import pytest
 
 
 def test_dock_button_follows_the_robot(card: Page) -> None:
@@ -18,6 +19,11 @@ def test_joystick(card: Page, execute: Callable[..., str]) -> None:
     commands = execute("cat", "/config/commands.log")
     assert "move 1.0 0.0 400" in commands
     assert "move 0.0 0.0 50" in commands
+
+
+@pytest.mark.usefixtures("card")
+def test_camera_films_for_a_viewer(execute: Callable[..., str]) -> None:
+    assert "video on\nquality auto" in execute("cat", "/config/commands.log")
 
 
 def test_photo_and_recording(card: Page, execute: Callable[..., str]) -> None:

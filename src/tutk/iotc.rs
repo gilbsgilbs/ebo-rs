@@ -245,7 +245,11 @@ async fn receive_loop(
 ) {
     let mut buf = vec![0u8; 2048];
     loop {
-        let Ok((n, from)) = sender.socket.recv_from(&mut buf).await else {
+        let received = tokio::select! {
+            received = sender.socket.recv_from(&mut buf) => received,
+            () = main_tx.closed() => break,
+        };
+        let Ok((n, from)) = received else {
             break;
         };
         let remote = sender.remote();

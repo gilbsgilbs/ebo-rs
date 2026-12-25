@@ -116,7 +116,7 @@ prints the reply. A reply has the request's type plus one.
 
 | Type | Meaning | |
 |------|---------|---|
-| `0x01ff`, `0x02ff` | Start, stop video. The session stays open | V |
+| `0x01ff`, `0x02ff` | Start, stop video. The session stays open, and the camera stays on until no session has been open for about a second | V |
 | `0x0300`, `0x0301` | Start, stop the microphone | V |
 | `0x9930` | Authorization with a token from Enabot's server | A |
 | `0x9936` | Part of the start sequence, answered with `0x9937` | V |
@@ -254,7 +254,7 @@ stored.
 | `power-sleep` | switch | Sleep, see below | `action sleep`, `wake` | V |
 | `audio-call_volume` | number | 0 to 100, how loud the client's sound plays | `volume set` | V |
 | `audio-volume` | number | 0 to 100, how loud the robot's own sounds are | | V |
-| `camera-sleep` | switch | Camera off | | A |
+| `camera-sleep` | switch | Camera off in the app. The EBO SE stores it, and the camera stays on | | V |
 | `recharge-mode` | switch | Return to the dock by itself | | A |
 | `drive-mode` | number | | | A |
 | `movement_record-switch` | switch | Record on movement | | A |

@@ -298,3 +298,5 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
                 self._muxer.kill()
             self._write(f"audio {state}")
             self._write(f"video {state}")
+            if self._filming:
+                self._write(f"quality {self.quality}")
