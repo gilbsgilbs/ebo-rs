@@ -1,0 +1,4 @@
+{
+  "formatter": { "indentStyle": "space", "lineWidth": 120 },
+  "files": { "includes": ["*.ts", "*.json", "!package-lock.json"] }
+}

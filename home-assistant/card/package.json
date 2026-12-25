@@ -1,0 +1,15 @@
+{
+  "name": "ebo-rs-card",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild ebo-rs-card.ts --bundle --format=esm --target=es2022 --outfile=../../custom_components/ebo_rs/ebo-rs-card.js",
+    "check": "tsc && biome check"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
+    "esbuild": "^0.28.2",
+    "home-assistant-js-websocket": "^9.11.0",
+    "typescript": "^7.1.2"
+  }
+}

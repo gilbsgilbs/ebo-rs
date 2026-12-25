@@ -1,0 +1,9 @@
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!README.md
+!pyproject.toml
+!src
+!home-assistant/card
+home-assistant/card/node_modules

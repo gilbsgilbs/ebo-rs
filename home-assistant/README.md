@@ -11,15 +11,11 @@ the configuration directory.
 
 ## Install
 
-1. From the root of the repository, build the wheel into the component. The
-   container is there because Home Assistant's image is Alpine, whose C library is
-   musl:
+1. From the root of the repository, build the two files that git does not hold, the
+   dashboard card and the wheel. This needs Docker only:
 
    ```bash
-   docker run --rm -v "$PWD":/src -w /src rust:alpine sh -c \
-     'apk add -q musl-dev maturin &&
-      maturin build --release --locked --compatibility musllinux_1_2 \
-        --target-dir /tmp/target --out custom_components/ebo_rs'
+   docker build -f home-assistant/Dockerfile -o custom_components/ebo_rs .
    ```
 
 2. Select H.264, which every browser plays. The robot remembers it:
@@ -36,7 +32,7 @@ the configuration directory.
 4. Restart Home Assistant, then add **Enabot EBO SE** under *Settings > Devices
    & services*. The form asks for the path of `ebo.toml`.
 
-To update, build the wheel again, copy the folder again and restart.
+To update, build again, copy the folder again and restart.
 
 On another architecture, change the wheel's name in `manifest.json` to the one
 the build prints. If `/config` is not the configuration directory, change the
