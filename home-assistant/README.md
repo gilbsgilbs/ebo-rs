@@ -183,11 +183,22 @@ actions:
 
 Home Assistant plays the camera over HLS out of the box, a few seconds behind.
 Driving by sight needs WebRTC, and that needs a go2rtc the browser can reach.
-The one inside the Home Assistant container only advertises addresses that
+The one that Home Assistant starts in its container only advertises addresses that
 browsers outside the host cannot use.
 
-Run go2rtc in the network namespace of Home Assistant, publish its WebRTC port,
-and advertise the host's LAN address, here `192.168.1.10`:
+Start it yourself in the same container, with the host's LAN address, here
+`192.168.1.10`. Save this as an executable `go2rtc.sh`:
+
+```sh
+#!/bin/sh
+exec go2rtc -config /config/go2rtc.yaml -config "{
+  api: {listen: '127.0.0.1:1984'},
+  rtsp: {listen: '127.0.0.1:8554'},
+  webrtc: {listen: ':18555', candidates: ['192.168.1.10:18555']}
+}"
+```
+
+The container runs it as a service, and publishes its WebRTC port:
 
 ```yaml
 services:
@@ -195,17 +206,8 @@ services:
     ports:
       - 18555:18555
       - 18555:18555/udp
-
-  go2rtc:
-    image: alexxit/go2rtc
-    restart: unless-stopped
-    network_mode: "service:homeassistant"
-    command:
-      - go2rtc
-      - -config
-      - /config/go2rtc.yaml
-      - -config
-      - "{api: {listen: '127.0.0.1:1984'}, rtsp: {listen: '127.0.0.1:8554'}, webrtc: {listen: ':18555', candidates: ['192.168.1.10:18555']}}"
+    volumes:
+      - ./go2rtc.sh:/etc/services.d/go2rtc/run:ro
 ```
 
 Then tell Home Assistant to use it, in `configuration.yaml`:
@@ -215,9 +217,10 @@ go2rtc:
   url: http://127.0.0.1:1984
 ```
 
-The shared namespace is required: the component serves its video on `127.0.0.1`
-only. go2rtc saves its streams to `/config/go2rtc.yaml`, so that file must stay
-writable. Outside the LAN, the player falls back to HLS.
+It has to run in this container. The component serves its video on `127.0.0.1` only, and
+Home Assistant does not look for go2rtc again if it was missing at startup. go2rtc
+saves its streams to `/config/go2rtc.yaml`, so that file must stay writable. Outside the
+LAN, the player falls back to HLS.
 
 ### Video quality
 
