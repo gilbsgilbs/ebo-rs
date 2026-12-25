@@ -41,7 +41,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     url = f"/{DOMAIN}/{CARD}"
     card = Path(__file__).parent / CARD
     await hass.http.async_register_static_paths(
-        [StaticPathConfig(url, str(card), False)]
+        [StaticPathConfig(url, str(card), cache_headers=False)]
     )
     # Browsers keep the card in their cache, so each version has its own address.
     modified = (await hass.async_add_executor_job(card.stat)).st_mtime_ns

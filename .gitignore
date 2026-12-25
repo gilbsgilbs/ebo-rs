@@ -8,3 +8,4 @@
 *.whl
 node_modules/
 /custom_components/ebo_rs/ebo-rs-card.js
+__pycache__/

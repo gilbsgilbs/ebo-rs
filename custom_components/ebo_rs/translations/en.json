@@ -14,6 +14,9 @@
       "already_configured": "This robot is already set up."
     }
   },
+  "exceptions": {
+    "not_connected": { "message": "The robot is not connected." }
+  },
   "entity": {
     "button": {
       "photo": { "name": "Photo" },

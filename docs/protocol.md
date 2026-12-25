@@ -286,6 +286,7 @@ This builds a frame:
 ```python
 import struct
 
+
 def frame(message_id, payload, crc_extra):
     header = bytes([len(payload), 0, 0, 0, message_id])
     crc = 0xFFFF
@@ -294,6 +295,7 @@ def frame(message_id, payload, crc_extra):
         t = (t ^ t << 4) & 0xFF
         crc = (crc >> 8) ^ (t << 8) ^ (t << 3) ^ (t >> 4)
     return (b"\xfe" + header + payload + struct.pack("<H", crc)).hex()
+
 
 # Ask for the system information
 print(frame(200, struct.pack("<HBB", 40109, 255, 1), 196))

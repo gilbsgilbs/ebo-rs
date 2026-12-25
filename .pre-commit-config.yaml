@@ -1,0 +1,48 @@
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+  - repo: https://github.com/rhysd/actionlint
+    rev: v1.7.12
+    hooks:
+      - id: actionlint
+  # uv.lock and package-lock.json hold the versions of these.
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt
+        language: system
+        entry: cargo fmt
+        types: [rust]
+        pass_filenames: false
+      - id: clippy
+        name: clippy
+        language: system
+        entry: cargo clippy --locked --all-targets -- --deny warnings
+        types_or: [rust, toml]
+        pass_filenames: false
+      - id: ruff-check
+        name: ruff check
+        language: system
+        entry: uv run --locked ruff check --fix
+        types: [python]
+        pass_filenames: false
+      - id: ruff-format
+        name: ruff format
+        language: system
+        entry: uv run --locked ruff format
+        types_or: [python, markdown]
+        pass_filenames: false
+      - id: mypy
+        name: mypy
+        language: system
+        entry: uv run --locked mypy
+        types: [python]
+        pass_filenames: false
+      - id: card
+        name: tsc and biome
+        language: system
+        entry: npm --prefix home-assistant/card run --silent check
+        files: ^home-assistant/card/
+        pass_filenames: false

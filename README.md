@@ -38,10 +38,18 @@ ebo wifi "My network" --png code.png
 ```bash
 cargo build --release
 cargo test
-cargo clippy --all-targets   # clean; clippy::pedantic is warned via [lints]
 ```
 
 Rust 1.88 or newer. No system libraries are required.
+
+To work on the code, install [uv](https://docs.astral.sh/uv/) and Node, then the hooks that
+check every commit:
+
+```bash
+npm ci --prefix home-assistant/card
+uv run pre-commit install
+uv run pre-commit run --all-files
+```
 
 ## Using it as a library
 

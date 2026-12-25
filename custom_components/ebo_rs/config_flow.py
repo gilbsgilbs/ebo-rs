@@ -14,7 +14,7 @@ from .coordinator import CONF_CONFIG_FILE
 
 def _read_uid(path: str) -> str:
     """Return the robot's UID from an `ebo.toml`."""
-    return tomllib.loads(Path(path).read_text(encoding="utf-8"))["uid"]
+    return str(tomllib.loads(Path(path).read_text(encoding="utf-8"))["uid"])
 
 
 class EboConfigFlow(ConfigFlow, domain=DOMAIN):

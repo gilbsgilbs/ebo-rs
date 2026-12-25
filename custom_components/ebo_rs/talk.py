@@ -7,13 +7,13 @@ import probatio
 
 from homeassistant.auth.permissions.const import POLICY_CONTROL
 from homeassistant.components import websocket_api
-from homeassistant.components.camera import DATA_COMPONENT
+from homeassistant.components.camera.const import DATA_COMPONENT
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import Unauthorized
 from homeassistant.helpers import config_validation as cv
 
+from .camera import EboCamera
 from .const import DOMAIN
-from .coordinator import EboConfigEntry
 
 
 @websocket_api.websocket_command(
@@ -33,13 +33,12 @@ async def async_talk(
     if not connection.user.permissions.check_entity(entity_id, POLICY_CONTROL):
         raise Unauthorized(entity_id=entity_id, permission=POLICY_CONTROL)
     camera = hass.data[DATA_COMPONENT].get_entity(entity_id)
-    if camera is None or camera.platform.platform_name != DOMAIN:
+    if not isinstance(camera, EboCamera):
         connection.send_error(
             msg["id"], websocket_api.ERR_NOT_FOUND, "Not the robot's camera"
         )
         return
-    entry: EboConfigEntry = camera.platform.config_entry
-    player = await entry.runtime_data.async_open_speaker()
+    player = await camera.coordinator.async_open_speaker()
 
     @callback
     def play(

@@ -3,11 +3,12 @@
 import asyncio
 from contextlib import suppress
 import fcntl
+from itertools import cycle
 import logging
 import os
 from pathlib import Path
-import random
 import re
+from typing import TYPE_CHECKING
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -57,7 +58,7 @@ SOUND_BACKLOG = 4096
 DECODE = (
     "ffmpeg -v error -fflags nobuffer -analyzeduration 0 -i pipe:0"
     " -f alaw -ar 8000 -ac 1 -flush_packets 1 pipe:1"
-).split()
+)
 
 # What the entities show, by the name `ebo stream` reads it with.
 SETTINGS = (
@@ -135,8 +136,10 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
         """Return a stream that plays the recording written to it."""
         self.check_connected()
         ffmpeg = await asyncio.create_subprocess_exec(
-            *DECODE, stdin=asyncio.subprocess.PIPE, stdout=self._speaker
+            *DECODE.split(), stdin=asyncio.subprocess.PIPE, stdout=self._speaker
         )
+        if TYPE_CHECKING:
+            assert ffmpeg.stdin is not None
         return ffmpeg.stdin
 
     async def async_media_path(self, suffix: str) -> Path:
@@ -152,12 +155,15 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
     def check_connected(self) -> None:
         """Raise an error unless the robot is connected."""
         if not (self.data and self.last_update_success):
-            raise HomeAssistantError("The robot is not connected")
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="not_connected"
+            )
 
     def _write(self, command: str) -> None:
-        if self._ebo is not None and self._ebo.returncode is None:
+        ebo = self._ebo
+        if ebo is not None and ebo.stdin is not None and ebo.returncode is None:
             _LOGGER.debug("> %s", command)
-            self._ebo.stdin.write(f"{command}\n".encode())
+            ebo.stdin.write(f"{command}\n".encode())
 
     async def _keep_connected(self) -> None:
         while True:
@@ -200,6 +206,8 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
         self._filming = True
         self._film_for_viewers()
         try:
+            if TYPE_CHECKING:
+                assert ebo.stderr is not None
             return await self._read_status(ebo.stderr)
         finally:
             self._write("quit")
@@ -214,6 +222,7 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
 
     async def _read_status(self, output: asyncio.StreamReader) -> str:
         reason = "ebo stopped"
+        settings = cycle(SETTINGS)
         while True:
             async with asyncio.timeout(SILENCE_LIMIT):
                 line = (await output.readline()).decode(errors="replace").strip()
@@ -223,7 +232,7 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
             if status := parse_status(line):
                 self.async_set_updated_data(self.data | status)
                 if BATTERY in status and (unread := set(SETTINGS) - self.data.keys()):
-                    self._write(f"read {random.choice(list(unread))}")
+                    self._write(f"read {next(s for s in settings if s in unread)}")
                 elif BATTERY in status and self.data[PATROL]:
                     # The robot does not say when it ends.
                     self._write(f"read {PATROL}")
@@ -239,6 +248,8 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
                 stdout=asyncio.subprocess.PIPE,
                 pass_fds=(sound,),
             )
+            if TYPE_CHECKING:
+                assert muxer.stdout is not None
             try:
                 with suppress(asyncio.IncompleteReadError):
                     while True:

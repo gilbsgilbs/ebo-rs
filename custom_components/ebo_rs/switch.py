@@ -64,12 +64,12 @@ class EboSwitch(EboEntity, SwitchEntity):
     @override
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn it on."""
-        self.coordinator.send(f"action {self.translation_key}-on")
+        self.coordinator.send(f"action {self._key}-on")
 
     @override
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn it off."""
-        self.coordinator.send(f"action {self.translation_key}-off")
+        self.coordinator.send(f"action {self._key}-off")
 
 
 class EboSetting(EboSwitch):
@@ -103,7 +103,8 @@ class EboRecorder(EboEntity, SwitchEntity):
         """Start a recording."""
         self.coordinator.check_connected()
         if self._recording is None:
-            self._recording = self.coordinator.config_entry.async_create_background_task(
+            entry = self.coordinator.config_entry
+            self._recording = entry.async_create_background_task(
                 self.hass, self._record(), "ebo recording"
             )
             self.async_write_ha_state()

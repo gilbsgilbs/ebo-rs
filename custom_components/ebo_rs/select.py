@@ -11,8 +11,8 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from .coordinator import QUALITIES, EboConfigEntry
 from .entity import EboEntity
 
-# By the robot's value of the setting.
-NIGHT_VISION = {0: "auto", 1: "off", 2: "on"}
+# The index is the robot's value of the setting.
+NIGHT_VISION = ["auto", "off", "on"]
 
 
 async def async_setup_entry(
@@ -31,13 +31,14 @@ class EboNightVision(EboEntity, SelectEntity):
     """The infrared light of the robot."""
 
     _attr_entity_category = EntityCategory.CONFIG
-    _attr_options = list(NIGHT_VISION.values())
+    _attr_options = NIGHT_VISION
 
     @property
     @override
     def current_option(self) -> str | None:
         """Return the setting the robot last reported."""
-        return NIGHT_VISION.get(self.coordinator.data.get("video-night_vision"))
+        value = self.coordinator.data.get("video-night_vision")
+        return None if value is None else NIGHT_VISION[int(value)]
 
     @override
     async def async_select_option(self, option: str) -> None:

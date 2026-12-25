@@ -37,9 +37,9 @@ class EboLevel(EboEntity, NumberEntity):
     @override
     def native_value(self) -> float | None:
         """Return the level the robot last reported."""
-        return self.coordinator.data.get(LEVELS[self.translation_key])
+        return self.coordinator.data.get(LEVELS[self._key])
 
     @override
     async def async_set_native_value(self, value: float) -> None:
         """Set the level."""
-        self.coordinator.send(f"set {LEVELS[self.translation_key]} {value}")
+        self.coordinator.send(f"set {LEVELS[self._key]} {value}")

@@ -1,10 +1,9 @@
 """Docking, driving and photo buttons of the EBO SE."""
 
-from typing import override
+from typing import TYPE_CHECKING, override
 
 from homeassistant.components.button import ButtonEntity
-from homeassistant.components.camera import DOMAIN as CAMERA_DOMAIN
-from homeassistant.components.camera import async_get_image
+from homeassistant.components.camera import DOMAIN as CAMERA_DOMAIN, async_get_image
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
@@ -47,7 +46,7 @@ class EboButton(EboEntity, ButtonEntity):
     @override
     async def async_press(self) -> None:
         """Send the command."""
-        self.coordinator.send(COMMANDS[self.translation_key])
+        self.coordinator.send(COMMANDS[self._key])
 
 
 class EboPhoto(EboEntity, ButtonEntity):
@@ -59,6 +58,8 @@ class EboPhoto(EboEntity, ButtonEntity):
         camera = er.async_get(self.hass).async_get_entity_id(
             CAMERA_DOMAIN, DOMAIN, f"{self.coordinator.config_entry.entry_id}_camera"
         )
+        if TYPE_CHECKING:
+            assert camera is not None
         image = await async_get_image(self.hass, camera)
         path = await self.coordinator.async_media_path(".jpg")
         await self.hass.async_add_executor_job(path.write_bytes, image.content)
