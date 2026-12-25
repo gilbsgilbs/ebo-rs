@@ -49,8 +49,7 @@
       "record": { "name": "Record" },
       "patrol": { "name": "Patrol" },
       "eyes": { "name": "Eyes" },
-      "avoid": { "name": "Obstacle avoidance" },
-      "fall": { "name": "Fall protection" }
+      "avoid": { "name": "Obstacle avoidance" }
     }
   },
   "services": {

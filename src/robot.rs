@@ -103,6 +103,7 @@ pub enum Action {
     NightOff,
     AvoidOn,
     AvoidOff,
+    /// Store the fall arrest setting of the EBO Air. An EBO SE drives off an edge anyway.
     FallOn,
     FallOff,
     /// Drive around the room until stopped, for an hour at most. It needs the right

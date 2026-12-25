@@ -62,7 +62,7 @@ front of these names, as in `camera.living_room_ebo`. Adapt the examples below.
 | `number.ebo_speed` | How fast the robot moves, from 0 to 100% |
 | `number.ebo_call_volume` | How loud the robot plays your voice |
 | `number.ebo_sounds_volume` | How loud its own sounds are |
-| `switch.ebo_eyes`, `switch.ebo_obstacle_avoidance`, `switch.ebo_fall_protection` | The robot's settings |
+| `switch.ebo_eyes`, `switch.ebo_obstacle_avoidance` | The robot's settings |
 
 The settings are read from the robot each time the component connects. A change
 made with another client in the meantime shows after the next connection.

@@ -31,7 +31,7 @@ ebo wifi "My network" --png code.png
 | Night vision, speed level | Verified on the robot |
 | Patrol | Drives around the room and returns to its dock. The robot needs a time server |
 | Eyes, obstacle avoidance, sleep | Verified on the robot |
-| Fall arrest | Accepted by the robot, effect not observed |
+| Fall arrest | No effect on the EBO SE. The robot stores the setting, and drives off a table |
 | Battery | Percentage, charging flag, voltage |
 | Wi-Fi change | A QR code that the robot scans |
 | First pairing | Needs the ROLA app once |

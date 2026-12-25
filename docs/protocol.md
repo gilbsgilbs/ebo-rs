@@ -185,7 +185,7 @@ Enabot's own, with 141 messages. These concern the EBO SE:
 | 200 | Command | 196 | `command u16, 255, 1` | V |
 | 201 | Result of a command | | `command u16, 255, component u8, result u8` | A |
 | 202 | Drive | 211 | `0 f32, -forward f32, turn f32, 0 f32, 0 u8`, repeated while moving | V |
-| 203 | Status | | `bits u32, ...`: bit 4 battery empty (A). Bit 3 means returning to the dock in the app, but the robot always sets it | V |
+| 203 | Status | | `bits u32, ...`: bit 4 battery empty. Bit 3 means returning to the dock in the app, but it also changes while the robot stands on a table or drives, so its meaning is not known | A |
 | 207 | Battery | | `volts f32, ..., percent u8` at 16, `charging u8` at 17 | V |
 | 217 | Progress of a firmware update | | | A |
 | 222 | Heartbeat | | `u16`: `0x0400` on the dock, `0x0008` standing still | V |
@@ -243,7 +243,7 @@ stored.
 | `video-night_vision` | number | 0 auto, 1 day, 2 night. Auto takes about 5 seconds to react | `action night-auto`, `night-on`, `night-off` | V |
 | `display-enable` | switch | The animated eyes or heart on its face | `action eyes-on`, `eyes-off` | V |
 | `control-auto_avoidance` | switch | Stops a few centimetres in front of an obstacle | `action avoid-on`, `avoid-off` | V |
-| `control-fallarrest` | switch | Fall arrest | `action fall-on`, `fall-off` | A |
+| `control-fallarrest` | switch | Fall arrest of the EBO Air. The EBO SE stores it, and drives off a table all the same | `action fall-on`, `fall-off` | V |
 | `security_patrol-enable` | switch | Allow patrols, starts nothing by itself | | V |
 | `power-sleep` | switch | Sleep, see below | `action sleep`, `wake` | V |
 | `audio-call_volume` | number | 0 to 100, how loud the client's sound plays | `volume set` | V |

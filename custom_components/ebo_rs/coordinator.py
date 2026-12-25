@@ -69,7 +69,6 @@ SETTINGS = (
     "display-enable",
     "video-night_vision",
     "control-auto_avoidance",
-    "control-fallarrest",
 )
 
 QUALITIES = ["auto", "high", "medium", "low"]

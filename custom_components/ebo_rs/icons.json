@@ -25,8 +25,7 @@
       "record": { "default": "mdi:record-rec" },
       "patrol": { "default": "mdi:robot-vacuum" },
       "eyes": { "default": "mdi:eye" },
-      "avoid": { "default": "mdi:shield-alert" },
-      "fall": { "default": "mdi:stairs" }
+      "avoid": { "default": "mdi:shield-alert" }
     }
   },
   "services": {

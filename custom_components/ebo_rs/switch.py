@@ -19,7 +19,6 @@ _LOGGER = logging.getLogger(__name__)
 SETTINGS = {
     "eyes": "display-enable",
     "avoid": "control-auto_avoidance",
-    "fall": "control-fallarrest",
 }
 
 # Fragments keep the file readable if Home Assistant stops while it records, and the

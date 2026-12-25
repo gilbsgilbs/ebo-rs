@@ -213,6 +213,8 @@ ffmpeg -i hello.mp3 -f alaw -ar 8000 -ac 1 hello.alaw
 * No Wi-Fi signal, and no obstacle telemetry, so "drive until something is in the
   way" cannot be built. The robot's own `control-auto_avoidance` setting is the
   only stopping mechanism: `ebo action avoid-on`.
+* **Nothing stops the robot at stairs or at the edge of a table.** `ebo action fall-on` only
+  stores the setting of another model, the EBO Air.
 * Patrols start now or not at all. Planned ones exist in the protocol but not in this
   client. The robot needs the right time to patrol, and gets it from a time server.
 
