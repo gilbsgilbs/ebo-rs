@@ -1,0 +1,11 @@
+default_config:
+
+go2rtc:
+  url: http://127.0.0.1:1984
+
+lovelace:
+  dashboards:
+    ebo-dashboard:
+      mode: yaml
+      title: EBO
+      filename: dashboard.yaml

@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - run: npm ci --prefix home-assistant/card
+      - run: uv run --locked pre-commit run --all-files --show-diff-on-failure
+
+  rust:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # The version of rust-toolchain.toml, and the oldest one that Cargo.toml supports.
+        toolchain: ["", "1.88"]
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --locked
+
+  home-assistant:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - run: npm ci --prefix home-assistant/card
+      - run: npm run build --prefix home-assistant/card
+      - uses: home-assistant/actions/hassfest@2026.11.0
+      - run: uv run --locked playwright install --with-deps chromium
+      - run: uv run --locked pytest --tracing retain-on-failure
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: browser-traces
+          path: test-results

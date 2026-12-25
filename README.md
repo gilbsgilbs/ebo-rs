@@ -51,6 +51,15 @@ uv run pre-commit install
 uv run pre-commit run --all-files
 ```
 
+The tests of the Home Assistant component need Docker. They start a real Home Assistant
+with a simulated robot, and use the card in a browser:
+
+```bash
+npm run build --prefix home-assistant/card
+uv run playwright install chromium
+uv run pytest
+```
+
 ## Using it as a library
 
 The `ebo` binary is a thin wrapper around the crate, which is the intended

@@ -79,6 +79,8 @@ type: custom:ebo-rs-card
 entity: camera.ebo
 ```
 
+[dashboard.yaml](dashboard.yaml) is a complete dashboard with the card, tiles and settings.
+
 Drag the knob to drive. The distance from the centre sets the speed. With the
 joystick focused, the arrow keys work too. The robot stops when the knob is
 released, and by itself after 0.4 seconds if the browser goes silent.
@@ -181,19 +183,9 @@ Driving by sight needs WebRTC, and that needs a go2rtc the browser can reach.
 The one that Home Assistant starts in its container only advertises addresses that
 browsers outside the host cannot use.
 
-Start it yourself in the same container, with the host's LAN address, here
-`192.168.1.10`. Save this as an executable `go2rtc.sh`:
-
-```sh
-#!/bin/sh
-exec go2rtc -config /config/go2rtc.yaml -config "{
-  api: {listen: '127.0.0.1:1984'},
-  rtsp: {listen: '127.0.0.1:8554'},
-  webrtc: {listen: ':18555', candidates: ['192.168.1.10:18555']}
-}"
-```
-
-The container runs it as a service, and publishes its WebRTC port:
+Start it yourself in the same container. Copy [go2rtc.sh](go2rtc.sh), replace the address in
+it with the one of the host in the local network, and keep it executable. The container
+runs it as a service, and publishes its WebRTC port:
 
 ```yaml
 services:

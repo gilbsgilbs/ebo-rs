@@ -10,9 +10,11 @@ requires-python = ">=3.13"
 [dependency-groups]
 dev = [
   "homeassistant",
+  "httpx2",
   "mypy",
   "pre-commit",
   "pytest",
+  "pytest-playwright",
   "ruff",
   # The camera component of Home Assistant imports these.
   "numpy",
@@ -44,6 +46,8 @@ ignore = [
   "D103",   # the name of a test says what it checks
   "INP001", # pytest imports no package
   "S101",   # pytest reads asserts
+  "S603",   # the tests run fixed commands
+  "S607",   # Docker's location differs
 ]
 
 # Home Assistant's own import order.
@@ -54,10 +58,11 @@ known-first-party = ["homeassistant"]
 split-on-trailing-comma = false
 
 [tool.pytest.ini_options]
-pythonpath = "."
+pythonpath = [".", "home-assistant/tests"]
 testpaths = "home-assistant/tests"
 
 [tool.mypy]
 strict = true
 explicit_package_bases = true
+mypy_path = "home-assistant/tests"
 files = ["custom_components", "home-assistant"]

@@ -1,0 +1,70 @@
+views:
+  - title: EBO
+    type: sections
+    max_columns: 3
+    sections:
+      - type: grid
+        column_span: 2
+        cards:
+          - type: custom:ebo-rs-card
+            entity: camera.ebo
+            grid_options: { columns: full }
+      - type: grid
+        cards:
+          - type: heading
+            heading: Robot
+            icon: mdi:robot
+          - type: tile
+            entity: sensor.ebo_battery
+            name: Battery
+          - type: tile
+            entity: binary_sensor.ebo_charging
+            name: Charger
+          - type: tile
+            entity: button.ebo_dock
+            name: Dock
+            hide_state: true
+            tap_action: { action: toggle }
+          - type: tile
+            entity: button.ebo_undock
+            name: Undock
+            hide_state: true
+            tap_action: { action: toggle }
+          - type: tile
+            entity: button.ebo_photo
+            name: Photo
+            hide_state: true
+            tap_action: { action: toggle }
+          - type: tile
+            entity: switch.ebo_record
+            name: Record
+            tap_action: { action: toggle }
+          - type: button
+            name: Photos and recordings
+            icon: mdi:folder-play
+            icon_height: 32px
+            grid_options: { columns: full, rows: 2 }
+            tap_action:
+              action: navigate
+              navigation_path: /media-browser/browser/%2Cmedia-source%3A%2F%2Fmedia_source%2Flocal%2Febo
+          - type: heading
+            heading: Settings
+            icon: mdi:cog
+          - type: tile
+            entity: select.ebo_video_quality
+            name: Video quality
+            grid_options: { columns: full }
+            features_position: inline
+            features: [{ type: select-options }]
+          - type: tile
+            entity: select.ebo_night_vision
+            name: Night vision
+            grid_options: { columns: full }
+            features_position: inline
+            features: [{ type: select-options }]
+          - type: tile
+            entity: number.ebo_speed
+            name: Speed
+            grid_options: { columns: full }
+            features_position: inline
+            features: [{ type: numeric-input, style: slider }]

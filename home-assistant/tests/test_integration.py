@@ -1,0 +1,40 @@
+"""The component and its card in Home Assistant."""
+
+from conftest import docker
+from playwright.sync_api import Page, expect
+
+
+def test_dock_button_follows_the_robot(card: Page) -> None:
+    card.locator("#undock").click()
+    expect(card.locator("#undock")).to_be_hidden()
+    card.locator("#dock").click()
+    expect(card.locator("#dock")).to_be_hidden()
+
+
+def test_joystick(card: Page, container: str) -> None:
+    card.locator("#pad").press("ArrowUp", delay=300)
+    card.wait_for_timeout(500)
+    commands = docker("exec", container, "cat", "/config/commands.log")
+    assert "move 1.0 0.0 400" in commands
+    assert "move 0.0 0.0 50" in commands
+
+
+def test_photo_and_recording(card: Page, container: str) -> None:
+    card.locator("#photo").click()
+    expect(card.locator("#photo")).to_be_enabled()
+    record = card.locator("#record")
+    record.click()
+    card.wait_for_timeout(3000)
+    record.click()
+    expect(record).to_have_attribute("aria-pressed", "false")
+    files = docker("exec", container, "ls", "/media/ebo")
+    assert ".jpg" in files
+    assert ".mp4" in files
+
+
+def test_fullscreen(card: Page) -> None:
+    button = card.locator("#fullscreen")
+    button.click()
+    expect(button).to_have_attribute("aria-pressed", "true")
+    button.click()
+    expect(button).to_have_attribute("aria-pressed", "false")
