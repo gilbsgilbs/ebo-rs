@@ -2,8 +2,10 @@
 
 import asyncio
 from contextlib import suppress
+import fcntl
 import logging
 import os
+import random
 import re
 
 from homeassistant.config_entries import ConfigEntry
@@ -17,6 +19,7 @@ _LOGGER = logging.getLogger(__name__)
 
 CONF_CONFIG_FILE = "config_file"
 BATTERY = "battery"
+PATROL = "patrol-active"
 CHARGING = "charging"
 
 RETRY_AFTER = 10
@@ -29,10 +32,54 @@ FILM_AFTER_LAST_VIEWER = 15
 CHUNK = 188 * 7
 VIEWER_BACKLOG = 4 * 1024 * 1024
 
+# Sound is stamped when it arrives. This counts samples instead, follows the
+# arrival slowly, or at once after a pause, and never runs backwards.
+_EVEN = (
+    "asetpts='st(1,PTS-NB_CONSUMED_SAMPLES-ld(0));"
+    "st(0,ld(0)+if(gt(ld(1),SR),ld(1),max(ld(1)/32,-NB_SAMPLES/16)))"
+    "+NB_CONSUMED_SAMPLES'"
+)
+# `-copyts` keeps both inputs on the same clock, however long the camera pauses.
 FFMPEG = (
-    "ffmpeg -v error -fflags nobuffer -probesize 32768 -use_wallclock_as_timestamps 1"
-    " -i pipe:0 -c copy -flush_packets 1 -f mpegts pipe:1"
+    "ffmpeg -v error -copyts"
+    " -fflags nobuffer -probesize 32768 -use_wallclock_as_timestamps 1 -i pipe:0"
+    " -use_wallclock_as_timestamps 1 -f alaw -ar 8000 -i pipe:{sound}"
+    f" -map 0:v -map 1:a -c:v copy -af {_EVEN} -c:a aac -ar 48000"
+    " -flush_packets 1 -pes_payload_size 0 -f mpegts pipe:1"
+)
+
+# Half a second. More would play late after a pause of the video.
+SOUND_BACKLOG = 4096
+
+# What a browser records, as `ebo stream --audio-in` expects it.
+DECODE = (
+    "ffmpeg -v error -fflags nobuffer -analyzeduration 0 -i pipe:0"
+    " -f alaw -ar 8000 -ac 1 -flush_packets 1 pipe:1"
 ).split()
+
+# What the entities show, by the name `ebo stream` reads it with.
+SETTINGS = (
+    PATROL,
+    "control-speed",
+    "audio-call_volume",
+    "audio-volume",
+    "display-enable",
+    "video-night_vision",
+    "control-auto_avoidance",
+    "control-fallarrest",
+)
+
+QUALITIES = ["auto", "high", "medium", "low"]
+
+# Seconds. Without a timer, a forgotten recording must not fill the disk.
+RECORD_TIMERS = {
+    "off": 3600,
+    "30s": 30,
+    "1min": 60,
+    "5min": 300,
+    "15min": 900,
+    "30min": 1800,
+}
 
 # These match what `stream_cmd` in src/main.rs logs.
 _BATTERY_LINE = re.compile(r"battery (\d+)% charge=(\d+)")
@@ -55,12 +102,16 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
 
     config_entry: EboConfigEntry
     stream_source: str
+    record_timer = "off"
 
     def __init__(self, hass: HomeAssistant, entry: EboConfigEntry) -> None:
         """Initialize the coordinator."""
         super().__init__(hass, _LOGGER, config_entry=entry, name=DOMAIN)
         self.data = {}
+        self._quality = "auto"
         self._ebo: asyncio.subprocess.Process | None = None
+        self._muxer: asyncio.subprocess.Process | None = None
+        self._speaker: int | None = None
         self._viewers: set[asyncio.StreamWriter] = set()
         self._filming = True
 
@@ -74,11 +125,33 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
             self.hass, self._keep_connected(), "ebo session"
         )
 
+    @property
+    def quality(self) -> str:
+        """The video quality, which every session starts with."""
+        return self._quality
+
+    @quality.setter
+    def quality(self, quality: str) -> None:
+        self._quality = quality
+        self._write(f"quality {quality}")
+
     def send(self, command: str) -> None:
         """Send a command to the connected robot."""
+        self.check_connected()
+        self._write(command)
+
+    async def async_open_speaker(self) -> asyncio.StreamWriter:
+        """Return a stream that plays the recording written to it."""
+        self.check_connected()
+        ffmpeg = await asyncio.create_subprocess_exec(
+            *DECODE, stdin=asyncio.subprocess.PIPE, stdout=self._speaker
+        )
+        return ffmpeg.stdin
+
+    def check_connected(self) -> None:
+        """Raise an error unless the robot is connected."""
         if not (self.data and self.last_update_success):
             raise HomeAssistantError("The robot is not connected")
-        self._write(command)
 
     def _write(self, command: str) -> None:
         if self._ebo is not None and self._ebo.returncode is None:
@@ -96,27 +169,33 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
 
     async def _run_session(self) -> str:
         """Run `ebo stream` until it exits and return the reason."""
+        self.data = {}
         video_out, video_in = os.pipe()
+        sound_out, sound_in = os.pipe()
+        speech_out, self._speaker = os.pipe()
+        fcntl.fcntl(sound_in, fcntl.F_SETPIPE_SZ, SOUND_BACKLOG)
         try:
-            ffmpeg = await asyncio.create_subprocess_exec(
-                *FFMPEG, stdin=video_out, stdout=asyncio.subprocess.PIPE
-            )
             self._ebo = ebo = await asyncio.create_subprocess_exec(
                 "ebo",
                 "--config",
                 self.config_entry.data[CONF_CONFIG_FILE],
                 "stream",
                 "--quiet",
-                "--no-audio",
+                "--audio-out",
+                f"/dev/fd/{sound_in}",
+                "--audio-in",
+                f"/dev/fd/{speech_out}",
                 stdin=asyncio.subprocess.PIPE,
                 stdout=video_in,
                 stderr=asyncio.subprocess.PIPE,
+                pass_fds=(sound_in, speech_out),
                 env=os.environ | {"NO_COLOR": "1", "RUST_LOG": "info"},
             )
         finally:
-            os.close(video_out)
-            os.close(video_in)
-        relay = asyncio.create_task(self._relay_video(ffmpeg.stdout))
+            for end in (video_in, sound_in, speech_out):
+                os.close(end)
+        relay = asyncio.create_task(self._relay_video(video_out, sound_out))
+        self._write(f"quality {self.quality}")
         self._filming = True
         self._film_for_viewers()
         try:
@@ -128,7 +207,9 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
                     await ebo.wait()
             except TimeoutError:
                 ebo.kill()
-            await relay
+            relay.cancel()
+            for end in (video_out, sound_out, self._speaker):
+                os.close(end)
 
     async def _read_status(self, output: asyncio.StreamReader) -> str:
         reason = "ebo stopped"
@@ -140,18 +221,40 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
             _LOGGER.debug("< %s", line)
             if status := parse_status(line):
                 self.async_set_updated_data(self.data | status)
+                if BATTERY in status and (unread := set(SETTINGS) - self.data.keys()):
+                    self._write(f"read {random.choice(list(unread))}")
+                elif BATTERY in status and self.data[PATROL]:
+                    # The robot does not say when it ends.
+                    self._write(f"read {PATROL}")
             elif line and " INFO " not in line:
                 reason = line
 
-    async def _relay_video(self, video: asyncio.StreamReader) -> None:
-        with suppress(asyncio.IncompleteReadError):
-            while True:
-                chunk = await video.readexactly(CHUNK)
-                for viewer in self._viewers:
-                    if viewer.transport.get_write_buffer_size() > VIEWER_BACKLOG:
-                        viewer.transport.abort()
-                    else:
-                        viewer.write(chunk)
+    async def _relay_video(self, video: int, sound: int) -> None:
+        """Send the video and the sound to the viewers."""
+        while True:
+            self._muxer = muxer = await asyncio.create_subprocess_exec(
+                *FFMPEG.format(sound=sound).split(),
+                stdin=video,
+                stdout=asyncio.subprocess.PIPE,
+                pass_fds=(sound,),
+            )
+            try:
+                with suppress(asyncio.IncompleteReadError):
+                    while True:
+                        self._send_to_viewers(await muxer.stdout.readexactly(CHUNK))
+                if await muxer.wait() >= 0:
+                    # Not killed by `_film_for_viewers`, so it failed.
+                    await asyncio.sleep(1)
+            finally:
+                if muxer.returncode is None:
+                    muxer.kill()
+
+    def _send_to_viewers(self, chunk: bytes) -> None:
+        for viewer in self._viewers:
+            if viewer.transport.get_write_buffer_size() > VIEWER_BACKLOG:
+                viewer.transport.abort()
+            else:
+                viewer.write(chunk)
 
     async def _serve_viewer(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -171,7 +274,12 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
             self.hass.loop.call_later(FILM_AFTER_LAST_VIEWER, self._film_for_viewers)
 
     def _film_for_viewers(self) -> None:
-        """Stop the camera while nobody watches."""
+        """Stop the camera and the microphone while nobody watches."""
         if self._filming != bool(self._viewers):
             self._filming = not self._filming
-            self._write(f"video {'on' if self._filming else 'off'}")
+            state = "on" if self._filming else "off"
+            if self._filming and self._muxer and self._muxer.returncode is None:
+                # It still holds the last picture from before the pause.
+                self._muxer.kill()
+            self._write(f"audio {state}")
+            self._write(f"video {state}")

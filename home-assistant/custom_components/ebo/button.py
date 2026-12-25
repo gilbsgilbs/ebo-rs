@@ -12,6 +12,8 @@ from .entity import EboEntity
 COMMANDS = {
     "dock": "action dock",
     "undock": "action undock",
+    "shake": "action shake",
+    "rush": "action rush",
     "forward": "move 0.6 0 400",
     "backward": "move -0.6 0 400",
     "left": "move 0 -0.6 300",

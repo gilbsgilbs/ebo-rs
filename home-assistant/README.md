@@ -1,10 +1,11 @@
 # Home Assistant
 
-`custom_components/ebo` adds the robot to Home Assistant: live video with a
-joystick, its battery, its settings, and actions for automations. The component
-runs `ebo stream` as a child process and talks to it over stdin, stdout and
-stderr. The `ebo` executable reaches Home Assistant as a Python wheel, which
-Home Assistant installs because the component's `manifest.json` names it.
+`custom_components/ebo` adds the robot to Home Assistant: live video with sound,
+a joystick and a talk button, its battery, its settings, and actions for
+automations. The component runs `ebo stream` as a child process and talks to it
+over stdin, stdout and stderr. The `ebo` executable reaches Home Assistant as a
+Python wheel, which Home Assistant installs because the component's
+`manifest.json` names it.
 
 Tested with the Home Assistant 2026.12.3 container on x86-64, with `/config` as
 the configuration directory.
@@ -49,24 +50,33 @@ front of these names, as in `camera.living_room_ebo`. Adapt the examples below.
 
 | Entity | What it does |
 |--------|--------------|
-| `camera.ebo` | Video without sound, and still images |
+| `camera.ebo` | Video with sound, and still images |
 | `sensor.ebo_battery` | Battery percentage |
 | `binary_sensor.ebo_charging` | On while the robot charges, and so while it is docked |
 | `button.ebo_dock`, `button.ebo_undock` | Send the robot to its dock, or push it off |
 | `button.ebo_forward`, `_backward`, `_left`, `_right` | One short movement |
 | `button.ebo_stop` | Stop at once |
-| `switch.ebo_eyes`, `switch.ebo_night_vision`, `switch.ebo_obstacle_avoidance`, `switch.ebo_fall_protection` | The robot's settings |
+| `button.ebo_shake`, `button.ebo_rush_forward` | Get a stuck robot free. It ignores them on its dock |
+| `switch.ebo_patrol` | Drives around the room by itself, see [Patrol](#patrol) |
+| `switch.ebo_record` | Records while it is on |
+| `select.ebo_recording_timer` | Ends every recording after this time. Without one, a recording ends after an hour |
+| `select.ebo_night_vision` | Infrared light. *Auto* turns it on in the dark |
+| `select.ebo_video_quality` | See [Video quality](#video-quality) |
+| `number.ebo_speed` | How fast the robot moves, from 0 to 100% |
+| `number.ebo_call_volume` | How loud the robot plays your voice |
+| `number.ebo_sounds_volume` | How loud its own sounds are |
+| `switch.ebo_eyes`, `switch.ebo_obstacle_avoidance`, `switch.ebo_fall_protection` | The robot's settings |
 
-A switch shows the value the robot last echoed, so it is unknown until its
-first use after a restart. [protocol.md](../docs/protocol.md) says which settings
-have an observed effect.
+The settings are read from the robot each time the component connects. A change
+made with another client in the meantime shows after the next connection.
+[protocol.md](../docs/protocol.md) says which settings have an observed effect.
 
 ## Control
 
-### The joystick
+### The card
 
-The integration comes with a dashboard card: the live video with a joystick over
-it. Add the **EBO** card from the card picker, or in YAML:
+The integration comes with a dashboard card: the live video with a joystick and
+two sound buttons over it. Add the **EBO** card from the card picker, or in YAML:
 
 ```yaml
 type: custom:ebo-card
@@ -77,9 +87,17 @@ Drag the knob to drive. The distance from the centre sets the speed. With the
 joystick focused, the arrow keys work too. The robot stops when the knob is
 released, and by itself after 0.4 seconds if the browser goes silent.
 
+The picture does not wait for the sound, so the sound can be up to half a second
+behind it. Other cards keep both together, at the expense of a later picture.
+
+Both buttons are crossed out while they are off. The loudspeaker button turns the
+robot's sound on and off in this browser. The microphone button plays your voice on
+the robot until you press it again. Browsers only offer the microphone to pages
+served over HTTPS, so the button is missing otherwise.
+
 After installing or updating, reload every open page, and close the companion app
-completely. Restarting Home Assistant does not reload them, and until then they
-show *Configuration error* in place of the card.
+completely. Restarting Home Assistant does not reload them. Until then they keep the
+previous card, or show *Configuration error* in its place.
 
 ### The `ebo.move` action
 
@@ -99,12 +117,47 @@ data:
   duration: 1000
 ```
 
-The robot scales every movement by its own speed level, which `ebo speed set`
-writes. If it takes commands without moving, raise that level.
+The robot scales every movement by its speed setting. If it takes commands without
+moving, raise `number.ebo_speed`.
 
 A new movement replaces the one in progress. The robot acknowledges a command
 when it accepts it, not when it completes it. Any movement cancels the docking
 routine, `button.ebo_stop` included.
+
+### Patrol
+
+`switch.ebo_patrol` makes the robot leave its dock within seconds and drive around the
+room. Switched off, it goes back to its dock. It does so by itself after an hour.
+
+The robot plans patrols by the clock, forgets the time when it loses power, and gets it
+from a time server on the internet every hour. If the switch turns on but the robot
+stays on its dock, it does not have the time: on a network without internet access,
+answer its requests to UDP port 123 with a time server of your own.
+
+### Photos and recordings
+
+`switch.ebo_record` saves a recording with sound to `ebo/` in the first media
+directory, `/media` by default. Changing the picture size during a recording, which
+the *High* quality does, spoils the rest of it.
+
+Home Assistant's own action saves a photo. As a dashboard button:
+
+```yaml
+type: button
+name: Photo
+icon: mdi:camera
+tap_action:
+  action: perform-action
+  perform_action: camera.snapshot
+  target:
+    entity_id: camera.ebo
+  data:
+    filename: "/media/ebo/{{ now().strftime('%Y-%m-%d %H.%M.%S') }}.jpg"
+```
+
+Both appear under *Media* in the sidebar. `/media` is a directory inside the
+container, so mount a volume there, or updating the container deletes them. Do not
+save to `/config/www`, which Home Assistant serves without a login.
 
 ### In an automation
 
@@ -172,14 +225,27 @@ The shared namespace is required: the component serves its video on `127.0.0.1`
 only. go2rtc saves its streams to `/config/go2rtc.yaml`, so that file must stay
 writable. Outside the LAN, the player falls back to HLS.
 
+### Video quality
+
+Driving needs six times the bandwidth of a still picture, so a slow connection shows
+as a delay while the robot moves. *Auto* starts at *Medium*. When the video falls
+behind it changes to *Low*, which has the same picture size and half the bandwidth,
+and returns to *Medium* after five minutes without delay. *High* is
+1080p, and was up to 1.5 seconds late while driving even on a good connection.
+
+| Quality | Picture | Bandwidth while driving |
+|---------|---------|-------------------------|
+| High | 1920x1080 | 4.5 Mbit/s |
+| Medium | 848x480 | 1.3 Mbit/s |
+| Low | 848x480 | 0.65 Mbit/s |
+
 ## Session and privacy
 
 The component keeps one session open, so the battery stays current and commands
-run at once. The camera only films while someone watches, and stops 15 seconds
-after the last viewer leaves. The microphone stays off.
+run at once. The camera and the microphone are only on while someone watches, even
+with the sound of the page off, and stop 15 seconds after the last viewer leaves.
 
-The robot accepts a second client, but the two share its bandwidth. Disable the
-integration entry before a long session with `ebo` or the ROLA app.
+The robot accepts `ebo` or the ROLA app as a second client at the same time.
 
 If the robot disappears, its entities become unavailable and the component keeps
 trying to reconnect. After a reboot of the robot, this can take a minute.

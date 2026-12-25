@@ -1,11 +1,48 @@
-// Live video of the robot with a joystick over it.
+// Live video of the robot with a joystick and sound buttons over it.
 
 // A movement outlasts the interval, so driving is smooth, and the robot stops
 // by itself soon after the browser goes silent.
-const INTERVAL_MS = 150;
+const INTERVAL_MS = 50;
 const MOVE_MS = 400;
 const DEAD_ZONE = 0.12;
 const KEYS = { ArrowUp: [0, 1], ArrowDown: [0, -1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] };
+
+/** The first element with this name, inside shadow roots too. */
+function find(root, name) {
+  for (const element of root.querySelectorAll("*")) {
+    if (element.localName === name) return element;
+    const inside = element.shadowRoot && find(element.shadowRoot, name);
+    if (inside) return inside;
+  }
+  return undefined;
+}
+
+/**
+ * The connection, except that the browser plays the sound and the picture of the video
+ * independently. It would delay the picture to keep them together.
+ */
+function unsynchronized(connection) {
+  const subscribeMessage = (callback, message, options) =>
+    connection.subscribeMessage(
+      message.type !== "camera/webrtc/offer"
+        ? callback
+        : (event) =>
+            callback(
+              event.type === "answer"
+                ? { ...event, answer: event.answer.replace(/(m=audio[^]*?a=msid:)\S+/, "$1sound") }
+                : event,
+            ),
+      message,
+      options,
+    );
+  return new Proxy(connection, {
+    get(target, name) {
+      if (name === "subscribeMessage") return subscribeMessage;
+      const value = target[name];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
 
 class EboCard extends HTMLElement {
   static getStubConfig(hass) {
@@ -34,6 +71,7 @@ class EboCard extends HTMLElement {
 
   disconnectedCallback() {
     this._release();
+    this._stopTalking?.();
   }
 
   async _build() {
@@ -51,9 +89,28 @@ class EboCard extends HTMLElement {
           position: absolute; left: 30%; top: 30%; width: 40%; height: 40%; border-radius: 50%;
           background: rgb(255 255 255 / 85%); pointer-events: none;
         }
+        #buttons { position: absolute; left: 3%; bottom: 7%; display: flex; gap: 12px; }
+        button {
+          width: 48px; height: 48px; border: 0; border-radius: 50%; cursor: pointer;
+          color: white; background: rgb(0 0 0 / 45%);
+        }
+        button[aria-pressed="true"] { background: var(--primary-color); }
+        button[aria-pressed="true"] ha-icon:first-child, button[aria-pressed="false"] ha-icon:last-child { display: none; }
+        #talk[aria-pressed="true"] { background: var(--error-color); }
+        button:focus-visible { outline: 3px solid var(--primary-color); }
       </style>
       <div id="video"></div>
+      <div id="buttons">
+        <button id="listen" aria-label="Listen" title="Listen" aria-pressed="false"><ha-icon icon="mdi:volume-off"></ha-icon><ha-icon icon="mdi:volume-high"></ha-icon></button>
+        <button id="talk" aria-label="Talk" title="Talk" aria-pressed="false"><ha-icon icon="mdi:microphone-off"></ha-icon><ha-icon icon="mdi:microphone"></ha-icon></button>
+      </div>
       <div id="pad" tabindex="0" role="application" aria-label="Drive the robot with the arrow keys"><div id="knob"></div></div>`;
+    // Home Assistant's player asks the page for its connection with this event.
+    root.getElementById("video").addEventListener("context-request", (event) => {
+      const { callback } = event;
+      event.callback = (value, unsubscribe) =>
+        callback(value?.connection ? { ...value, connection: unsynchronized(value.connection) } : value, unsubscribe);
+    });
     this._pad = root.getElementById("pad");
     this._knob = root.getElementById("knob");
     this._pad.addEventListener("pointerdown", (event) => {
@@ -69,6 +126,13 @@ class EboCard extends HTMLElement {
     this._pad.addEventListener("keyup", (event) => this._key(event, false));
     this._pad.addEventListener("blur", () => this._release());
 
+    this._listenButton = root.getElementById("listen");
+    this._listenButton.addEventListener("click", () => this._listen());
+    this._talkButton = root.getElementById("talk");
+    this._talkButton.addEventListener("click", () => (this._stopTalking ? this._stopTalking() : this._talk()));
+    // Browsers only offer the microphone to pages served over HTTPS.
+    this._talkButton.hidden = !navigator.mediaDevices;
+
     const helpers = await window.loadCardHelpers();
     this._video = helpers.createCardElement({
       type: "picture-entity",
@@ -80,6 +144,48 @@ class EboCard extends HTMLElement {
     });
     this._video.hass = this._hass;
     root.getElementById("video").append(this._video);
+  }
+
+  _listen() {
+    const player = find(this.shadowRoot, "ha-camera-stream");
+    if (!player) return;
+    player.muted = !player.muted;
+    this._listenButton.ariaPressed = String(!player.muted);
+  }
+
+  async _talk() {
+    this._stopTalking = () => {};
+    let microphone;
+    try {
+      microphone = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true } });
+      const recorder = new MediaRecorder(microphone);
+      const { connection } = this._hass;
+      const unsubscribe = await connection.subscribeMessage(
+        ({ handler_id }) => {
+          recorder.ondataavailable = ({ data }) => connection.socket.send(new Blob([Uint8Array.of(handler_id), data]));
+          recorder.start(100);
+        },
+        { type: "ebo/talk", entity_id: this._config.entity },
+        { resubscribe: false },
+      );
+      this._stopTalking = () => {
+        this._endTalk(microphone);
+        recorder.onstop = () => unsubscribe().catch(() => {});
+        if (recorder.state === "inactive") recorder.onstop();
+        else recorder.stop();
+      };
+      this._talkButton.ariaPressed = "true";
+      if (!this.isConnected) this._stopTalking();
+    } catch (error) {
+      this._endTalk(microphone);
+      this.dispatchEvent(new CustomEvent("hass-notification", { bubbles: true, composed: true, detail: { message: `Cannot talk: ${error.message}` } }));
+    }
+  }
+
+  _endTalk(microphone) {
+    microphone?.getTracks().forEach((track) => track.stop());
+    this._stopTalking = undefined;
+    this._talkButton.ariaPressed = "false";
   }
 
   _drag(event) {

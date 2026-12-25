@@ -4,6 +4,7 @@ from pathlib import Path
 
 import probatio
 
+from homeassistant.components import websocket_api
 from homeassistant.components.camera import DOMAIN as CAMERA_DOMAIN
 from homeassistant.components.frontend import add_extra_js_url
 from homeassistant.components.http import StaticPathConfig
@@ -14,6 +15,7 @@ from homeassistant.helpers.typing import ConfigType
 
 from .const import DOMAIN
 from .coordinator import EboConfigEntry, EboCoordinator
+from .talk import async_talk
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
@@ -21,6 +23,8 @@ PLATFORMS = [
     Platform.BINARY_SENSOR,
     Platform.BUTTON,
     Platform.CAMERA,
+    Platform.NUMBER,
+    Platform.SELECT,
     Platform.SENSOR,
     Platform.SWITCH,
 ]
@@ -32,12 +36,16 @@ _DURATION = probatio.All(probatio.Coerce(int), probatio.Range(min=50, max=5000))
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Register the action and the dashboard card."""
+    """Register the actions and the dashboard card."""
+    websocket_api.async_register_command(hass, async_talk)
     url = f"/{DOMAIN}/{CARD}"
+    card = Path(__file__).parent / CARD
     await hass.http.async_register_static_paths(
-        [StaticPathConfig(url, str(Path(__file__).parent / CARD), False)]
+        [StaticPathConfig(url, str(card), False)]
     )
-    add_extra_js_url(hass, url)
+    # Browsers keep the card in their cache, so each version has its own address.
+    modified = (await hass.async_add_executor_job(card.stat)).st_mtime_ns
+    add_extra_js_url(hass, f"{url}?{modified}")
     service.async_register_platform_entity_service(
         hass,
         DOMAIN,

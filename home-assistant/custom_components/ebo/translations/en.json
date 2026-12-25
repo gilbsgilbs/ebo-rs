@@ -18,15 +18,44 @@
     "button": {
       "dock": { "name": "Dock" },
       "undock": { "name": "Undock" },
+      "shake": { "name": "Shake" },
+      "rush": { "name": "Rush forward" },
       "forward": { "name": "Forward" },
       "backward": { "name": "Backward" },
       "left": { "name": "Left" },
       "right": { "name": "Right" },
       "stop": { "name": "Stop" }
     },
+    "number": {
+      "speed": { "name": "Speed" },
+      "call_volume": { "name": "Call volume" },
+      "volume": { "name": "Sounds volume" }
+    },
+    "select": {
+      "night": {
+        "name": "Night vision",
+        "state": { "auto": "Auto", "off": "Off", "on": "On" }
+      },
+      "quality": {
+        "name": "Video quality",
+        "state": { "auto": "Auto", "high": "High (1080p)", "medium": "Medium", "low": "Low" }
+      },
+      "record_timer": {
+        "name": "Recording timer",
+        "state": {
+          "off": "Off",
+          "30s": "30 seconds",
+          "1min": "1 minute",
+          "5min": "5 minutes",
+          "15min": "15 minutes",
+          "30min": "30 minutes"
+        }
+      }
+    },
     "switch": {
+      "record": { "name": "Record" },
+      "patrol": { "name": "Patrol" },
       "eyes": { "name": "Eyes" },
-      "night": { "name": "Night vision" },
       "avoid": { "name": "Obstacle avoidance" },
       "fall": { "name": "Fall protection" }
     }
