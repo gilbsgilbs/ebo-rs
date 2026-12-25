@@ -19,7 +19,7 @@ jobs:
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
-      - run: gh pr merge "$BRANCH" --squash --match-head-commit "$COMMIT"
+      - run: gh pr merge "$BRANCH" --squash --delete-branch --match-head-commit "$COMMIT"
         env:
           BRANCH: ${{ github.event.workflow_run.head_branch }}
           COMMIT: ${{ github.event.workflow_run.head_sha }}

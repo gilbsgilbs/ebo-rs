@@ -3,6 +3,7 @@
 !Cargo.lock
 !LICENSE
 !README.md
+!docs/pypi.md
 !pyproject.toml
 !src
 !home-assistant/card

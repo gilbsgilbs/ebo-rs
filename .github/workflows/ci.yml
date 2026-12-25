@@ -56,6 +56,14 @@ jobs:
           name: browser-traces
           path: test-results
 
+  # The installation from source, see home-assistant/README.md.
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -f home-assistant/Dockerfile -o custom_components/ebo_rs .
+      - run: ls custom_components/ebo_rs/ebo-rs-card.js custom_components/ebo_rs/*.whl
+
   # HACS only accepts public repositories.
   hacs:
     if: ${{ !github.event.repository.private }}

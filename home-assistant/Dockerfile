@@ -14,6 +14,7 @@ FROM rust:1-alpine AS wheel
 RUN apk add --no-cache maturin musl-dev
 WORKDIR /src
 COPY Cargo.* LICENSE README.md pyproject.toml ./
+COPY docs/pypi.md docs/
 COPY src src
 RUN --mount=type=cache,target=target --mount=type=cache,target=/usr/local/cargo/registry \
   maturin build --release --locked --compatibility musllinux_1_2 --out /wheel
