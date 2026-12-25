@@ -10,7 +10,7 @@ cargo build --release
 # binary: target/release/ebo
 ```
 
-Rust 1.88 or newer. No system libraries are required. `ebo snapshot --jpeg`
+Rust 1.89 or newer. No system libraries are required. `ebo snapshot --jpeg`
 needs `ffmpeg`.
 
 ## Set up a new robot
@@ -21,7 +21,7 @@ internet access. Install [uv](https://docs.astral.sh/uv/), then:
 
 1. Hold the reset button of the robot for five seconds. It restarts with all its lights
    on. A reset makes its previous credentials invalid.
-2. Run the script, and answer its questions:
+2. From the root of the repository, run the script and answer its questions:
 
    ```bash
    uv run pairing/ebo_pair.py
