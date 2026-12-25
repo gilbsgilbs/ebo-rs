@@ -2,9 +2,13 @@
 name = "ebo-rs"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Standalone Enabot EBO SE controller (TUTK/Kalay client in Rust)"
 license = "GPL-3.0-or-later"
+repository = "https://github.com/gilbsgilbs/ebo-rs"
+keywords = ["enabot", "ebo", "robot", "tutk", "home-automation"]
+categories = ["command-line-utilities", "hardware-support"]
+include = ["/src", "/tests", "/docs/*.md", "/ebo.toml.example", "/LICENSE", "/README.md"]
 
 [lints.clippy]
 pedantic = "warn"

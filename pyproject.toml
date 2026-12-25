@@ -5,7 +5,18 @@ build-backend = "maturin"
 [project]
 name = "ebo-rs"
 dynamic = ["version", "description", "license"]
+readme = "docs/pypi.md"
 requires-python = ">=3.13"
+classifiers = [
+  "Environment :: Console",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Rust",
+  "Topic :: Home Automation",
+]
+
+[project.urls]
+Repository = "https://github.com/gilbsgilbs/ebo-rs"
+"Home Assistant" = "https://github.com/gilbsgilbs/ebo-rs/tree/master/home-assistant"
 
 [dependency-groups]
 dev = [
@@ -20,6 +31,8 @@ dev = [
   "numpy",
   "pyturbojpeg",
 ]
+
+release = ["maturin[zig]", "twine"]
 
 [tool.maturin]
 bindings = "bin"

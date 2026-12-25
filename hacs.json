@@ -1,0 +1,7 @@
+{
+  "name": "Enabot EBO SE",
+  "filename": "ebo_rs.zip",
+  "hide_default_branch": true,
+  "homeassistant": "2026.12.0",
+  "zip_release": true
+}

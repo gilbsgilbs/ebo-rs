@@ -40,7 +40,7 @@ cargo build --release
 cargo test
 ```
 
-Rust 1.88 or newer. No system libraries are required.
+Rust 1.89 or newer. No system libraries are required.
 
 To work on the code, install [uv](https://docs.astral.sh/uv/) and Node, then the hooks that
 check every commit:
