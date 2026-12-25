@@ -12,6 +12,8 @@ ebo stream > video.h265          # commands on stdin while it runs
 ebo wifi "My network" --png code.png
 ```
 
+![The live video of the robot in Home Assistant, with a joystick and buttons](docs/images/fullscreen.png)
+
 * [User guide](docs/user-guide.md): setup, configuration, every command
 * [Home Assistant](home-assistant/README.md): live video and sound, a joystick, automations
 * [Protocol](docs/protocol.md): everything known about it, including what this
@@ -121,9 +123,10 @@ A few pieces are implemented here rather than pulled from a crate:
 
 * **TUTK IOTC/AV/RDT.** These are closed protocols with no Rust implementation;
   the public go2rtc client is a protocol reference.
-* **The EBO `MAVLink` dialect.** It is private (messages 14, 16, 17, 200, 202, 207,
-  228, 229). The `mavlink` crate would need a generated dialect for a few small
-  messages; the local builders are validated against known frames.
+* **The EBO `MAVLink` dialect.** It is Enabot's own, and
+  [protocol.md](docs/protocol.md) lists its messages. The `mavlink` crate would need a
+  generated dialect for a few small messages; the local builders are validated against
+  known frames.
 * **Packet layouts, by hand rather than with `binrw`, `deku` or `zerocopy`.**
   The wire structs are sparse and offset-addressed -- the AV login writes at
   offsets 0, 2, 16, 18, 20, 24, 281, 538 and up in a 570-byte buffer -- so a
@@ -136,6 +139,21 @@ Every change is run against a real EBO SE before it is committed: `clippy`, the
 tests, then one session that drives the robot and compares the decoded video
 frame to frame to confirm that it moved.
 
+## Similar projects
+
+* [ebo-se-lan-bridge](https://github.com/lilium360/ebo-se-lan-bridge), for the EBO SE,
+  runs TUTK's own libraries on a Raspberry Pi and reaches Home Assistant over MQTT. You
+  extract the libraries from your own device. It plays the robot's sound, and does not
+  talk through it.
+* [ebo-body](https://github.com/jglwiz/ebo-body), for the EBO SE, is a bridge in Go with a
+  web cockpit, made for recording data sets and for AI agents.
+* [ha-enabot](https://github.com/Playcolors-co/ha-enabot) brings the EBO Air 2 and other
+  models to Home Assistant through Enabot's cloud. It does not support the EBO SE.
+
+`ebo-rs` is for the EBO SE only. It needs no vendor library, no cloud and no extra machine:
+one program speaks the protocol itself, and Home Assistant gets a native integration with a
+card to drive the robot. Only the first pairing still needs the ROLA app.
+
 ## Legal
 
 This is an independent interoperability project, not affiliated with or
@@ -143,7 +161,8 @@ endorsed by Enabot or ThroughTek. *Enabot*, *EBO*, *ROLA*, *TUTK* and *Kalay*
 are trademarks of their respective owners. You must use it only with hardware
 you own and are authorized to access, and comply with your local laws and the
 vendors' terms. No vendor SDK, firmware or app code is included or
-redistributed. The static interoperability strings are documented above.
+redistributed. The [user guide](docs/user-guide.md) names the static strings that
+interoperability needs.
 
 Copyright (C) 2026 ebo-rs contributors. Licensed under the GNU General Public License,
 version 3 or later, see [LICENSE](LICENSE).

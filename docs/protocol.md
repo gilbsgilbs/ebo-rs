@@ -126,14 +126,16 @@ prints the reply. A reply has the request's type plus one.
 | `0x9901` | Take a photo, stored on the robot | A |
 | `0x9902`, `0x9903` | Start, stop a recording, stored on the robot | A |
 | `0x0350`, `0x0351` | Start, stop the speaker, see below | V |
+| `0x9910`, `0x9911` | Start, stop the tracking mode | A |
+| `0x9918`, `0x9919` | Open, close the channel that reports the tracking | A |
 | `0x9928` | Choose the target of the tracking mode | A |
 | `0x9950`, `0x9952` | Open, close the channel that lists the stored files | A |
 
 The robot sends `0x0040` unasked. It never answers `0x0322`, `0x0325`, `0x0330`
 and `0x0344`, which are TUTK's standard stream, device and Wi-Fi queries.
 
-The app also uses `0x9910`, `0x9911`, `0x9918` to `0x9926` around tracking.
-Their exact meaning is not established.
+The payload of the tracking requests is `3 i32, 1 u8` and three zero bytes. The EBO Air has
+its own: `0x9920` or `0x9924` start, `0x9926` stops, `0x9922` closes the channel.
 
 ### Speaker (V)
 
@@ -181,13 +183,20 @@ Enabot's own, with 141 messages. These concern the EBO SE:
 | 155 | Set a schedule | 84 | See below | V |
 | 156, 157 | Schedule command and its result | 208, 195 | `id i32, type u8, request u8` | V |
 | 200 | Command | 196 | `command u16, 255, 1` | V |
+| 201 | Result of a command | | `command u16, 255, component u8, result u8` | A |
 | 202 | Drive | 211 | `0 f32, -forward f32, turn f32, 0 f32, 0 u8`, repeated while moving | V |
 | 203 | Status | | `bits u32, ...`: bit 3 returning to the dock, bit 4 battery empty | A |
 | 207 | Battery | | `volts f32, ..., percent u8` at 16, `charging u8` at 17 | V |
+| 217 | Progress of a firmware update | | | A |
 | 222 | Heartbeat | | `u16`: `0x0400` on the dock, `0x0008` standing still | V |
 | 226 | Read a parameter | 100 | `-1 i16, 255, 3, name [32]`, answered with 228 | V |
 | 228 | Parameter value | | `value f32, count u16, index u16, name [32], type u8` | V |
 | 229 | Write a parameter | 208 | `value f32, 255, 3, name [32], type u8`, answered with 228 | V |
+| 240 | Motor temperatures | | `right f32, left f32`, then for each an overheating flag `u8` | A |
+
+The app calls the three numbers after the volts in message 207 measured current, estimated
+voltage and charge voltage. The last two read about 1848 and 299 on the robot, so their
+units are not known.
 
 Older robots use one message per setting instead of parameters: 25 volume, 27
 eyes, 39 obstacle avoidance and 205 speed, each with one byte (A).
@@ -208,8 +217,18 @@ Message 200 carries a number:
 | 40113, 40114 | Laser on, off, on robots that have the module | | A |
 | 40156 | Report the state of the SD card, as parameters in message 231 | | V |
 
-The app also sends 40112, 40120, 40130, 40131, 40150, 40155, 40157 and 40162. Their
-meaning is not established, so do not send them.
+The app sends these too, and their effect on the robot is not known, so do not send them:
+
+| Command | When the app sends it (A) |
+|---------|---------------------------|
+| 40130, 40131 | Automatic cat teasing off, on, on robots with the laser |
+| 40150 | On the page that checks the health of the robot |
+| 40155 | Every 3 seconds during live video, from camera firmware v1.6.9 on |
+| 40157 | Before it lists the stored files |
+| 40162 | Every 2 seconds during live video, and on the page of the cat collar |
+| 40112 | Every second during live video, but not to an EBO SE |
+
+40120 is not a command. The app uses the number internally for messages 226 and 229.
 
 ### Parameters
 
@@ -330,8 +349,9 @@ with all of these unreachable (V):
 |------|---|
 | `ebo.enabotserverintl.com` | Enabot's server, tried in four rounds before the local service starts |
 | `*.iotcplatform.com` | TUTK's servers, for remote access |
-| `www.linux.org`, `www.freebsd.org` | Probably connectivity checks |
-| `*.pool.ntp.org`, `ntp1.aliyun.com`, `ntp.neu.edu.cn`, `time.asia.apple.com` | Time |
+| `www.linux.org`, `www.freebsd.org`, `ntp.neu.edu.cn` | Probably connectivity checks, every half hour |
+| `119.28.206.193` | Time, every hour. The address is fixed, so it needs no DNS server |
+| `*.pool.ntp.org`, `time.google.com`, `time.cloudflare.com`, `time.asia.apple.com`, `ntp1.aliyun.com` | Time, when the fixed address does not answer |
 
 ## Dead ends
 

@@ -6,6 +6,8 @@ its settings, and actions for automations. It runs `ebo stream` as a child proce
 talks to it over stdin, stdout and stderr. The `ebo` executable reaches Home Assistant as
 a Python wheel, which Home Assistant installs because `manifest.json` names it.
 
+![A dashboard with the live video, the joystick, and the robot's battery and settings](../docs/images/dashboard.png)
+
 Tested with the Home Assistant 2026.12.3 container on x86-64, with `/config` as
 the configuration directory.
 
