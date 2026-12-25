@@ -75,6 +75,7 @@ SETTINGS = (
 )
 
 QUALITIES = ["auto", "high", "medium", "low"]
+CODECS = ["h264", "h265"]
 
 # These match what `stream_cmd` in src/bin/ebo/stream.rs logs.
 _BATTERY_LINE = re.compile(r"battery (\d+)% charge=(\d+)")
@@ -103,6 +104,7 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
         super().__init__(hass, _LOGGER, config_entry=entry, name=DOMAIN)
         self.data = {}
         self._quality = "auto"
+        self.codec = CODECS[0]
         self._ebo: asyncio.subprocess.Process | None = None
         self._muxer: asyncio.subprocess.Process | None = None
         self._speaker: int | None = None
@@ -293,9 +295,11 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
         if self._filming != bool(self._viewers):
             self._filming = not self._filming
             state = "on" if self._filming else "off"
-            if self._filming and self._muxer and self._muxer.returncode is None:
-                # It still holds the last picture from before the pause.
-                self._muxer.kill()
+            if self._filming:
+                if self._muxer and self._muxer.returncode is None:
+                    # It still holds the last picture from before the pause.
+                    self._muxer.kill()
+                self._write(f"codec {self.codec}")
             self._write(f"audio {state}")
             self._write(f"video {state}")
             if self._filming:

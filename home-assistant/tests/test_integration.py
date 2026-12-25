@@ -23,7 +23,8 @@ def test_joystick(card: Page, execute: Callable[..., str]) -> None:
 
 @pytest.mark.usefixtures("card")
 def test_camera_films_for_a_viewer(execute: Callable[..., str]) -> None:
-    assert "video on\nquality auto" in execute("cat", "/config/commands.log")
+    commands = execute("cat", "/config/commands.log")
+    assert "codec h264\naudio on\nvideo on\nquality auto" in commands
 
 
 def test_photo_and_recording(card: Page, execute: Callable[..., str]) -> None:

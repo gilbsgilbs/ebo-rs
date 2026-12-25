@@ -43,6 +43,10 @@
       "quality": {
         "name": "Video quality",
         "state": { "auto": "Auto", "high": "High (1080p)", "medium": "Medium", "low": "Low" }
+      },
+      "codec": {
+        "name": "Video codec",
+        "state": { "h264": "H.264", "h265": "H.265" }
       }
     },
     "switch": {

@@ -57,6 +57,12 @@ views:
             features_position: inline
             features: [{ type: select-options }]
           - type: tile
+            entity: select.ebo_video_codec
+            name: Video codec
+            grid_options: { columns: full }
+            features_position: inline
+            features: [{ type: select-options }]
+          - type: tile
             entity: select.ebo_night_vision
             name: Night vision
             grid_options: { columns: full }

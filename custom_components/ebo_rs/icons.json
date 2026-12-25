@@ -19,7 +19,8 @@
     },
     "select": {
       "night": { "default": "mdi:weather-night" },
-      "quality": { "default": "mdi:quality-high" }
+      "quality": { "default": "mdi:quality-high" },
+      "codec": { "default": "mdi:file-video" }
     },
     "switch": {
       "record": { "default": "mdi:record-rec" },

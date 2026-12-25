@@ -21,14 +21,7 @@ the configuration directory.
    how to get that file. Set `robot_ip` in it to the address Home Assistant reaches the
    robot at.
 
-4. Select H.264, which every browser plays. The robot remembers it. This uses the `ebo`
-   program, which the [user guide](../docs/user-guide.md#install) explains how to install:
-
-   ```bash
-   ebo codec set h264
-   ```
-
-5. Add **Enabot EBO SE** under *Settings > Devices & services*. The form asks for the path
+4. Add **Enabot EBO SE** under *Settings > Devices & services*. The form asks for the path
    of `ebo.toml`.
 
 ### From source
@@ -66,6 +59,7 @@ front of these names, as in `camera.living_room_ebo`. Adapt the examples below.
 | `switch.ebo_record` | Records while it is on, for an hour at most |
 | `select.ebo_night_vision` | Infrared light. *Auto* turns it on in the dark |
 | `select.ebo_video_quality` | See [Video quality](#video-quality) |
+| `select.ebo_video_codec` | H.265 needs about half the bandwidth of H.264, but is about two seconds late in browsers whose WebRTC does not support it, such as Firefox. A change applies the next time the video starts |
 | `number.ebo_speed` | How fast the robot moves, from 0 to 100% |
 | `number.ebo_call_volume` | How loud the robot plays your voice |
 | `number.ebo_sounds_volume` | How loud its own sounds are |

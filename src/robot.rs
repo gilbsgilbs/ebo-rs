@@ -11,7 +11,7 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, interval};
 use crate::config::Config;
 use crate::ebo::mavlink::{self, ParamValue};
 use crate::quality::{Adaptive, Level};
-use crate::tutk::av::{AvEvent, AvSession, Media};
+use crate::tutk::av::{AvEvent, AvSession, IOTYPE_ENCODING_SET, Media, encoding_set_payload};
 use crate::tutk::iotc::Iotc;
 use crate::tutk::rdt::RdtChannel;
 use crate::tutk::speaker::{self, Speaker};
@@ -87,6 +87,9 @@ pub enum Command {
     /// Set the video quality. [`Level::Auto`] keeps the video on time. Reports no
     /// `CommandDone`, like [`Command::Audio`].
     Quality(Level),
+    /// Set the encoder, by its [`encoding_set_payload`] type. Reports no
+    /// `CommandDone`, like [`Command::Audio`].
+    Codec(i32),
     /// Ask the event loop to stop.
     Quit,
 }
@@ -677,6 +680,12 @@ impl Robot {
                 self.adaptive = (level == Level::Auto).then(|| Adaptive::new(now));
                 let level = self.adaptive.as_ref().map_or(level, |_| Adaptive::START);
                 self.av.quality(level).await?;
+                return Ok(None);
+            }
+            Command::Codec(encode_type) => {
+                self.av
+                    .send_io(IOTYPE_ENCODING_SET, &encoding_set_payload(encode_type))
+                    .await?;
                 return Ok(None);
             }
             Command::SetParam { group, key, value } => {

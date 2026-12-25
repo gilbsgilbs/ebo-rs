@@ -196,6 +196,7 @@ video on|off                           # start or stop the camera
 set <parameter> <0-100>                # control-speed, audio-call_volume or audio-volume
 read <parameter>                       # log a stored setting, see protocol.md
 quality auto|high|medium|low           # auto lowers it while the video arrives late
+codec h264|h265                        # the robot keeps the choice
 raw <hex>                              # a MAVLink frame, for probing
 stop
 quit

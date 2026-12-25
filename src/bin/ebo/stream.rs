@@ -14,7 +14,7 @@ use ebo_rs::quality::Level;
 use ebo_rs::robot::{Action, Command, Event, PATROL_ACTIVE, Robot};
 use ebo_rs::tutk::av::{Media, StreamStats};
 
-use crate::cli::{action_parser, axis_parser, level_parser};
+use crate::cli::{VideoCodec, action_parser, axis_parser, level_parser};
 use crate::video::{describe_video, stats_line, stats_summary};
 
 /// The parameters `set` accepts, as `group-key`.
@@ -60,6 +60,8 @@ enum StreamCmd {
     Read { parameter: String },
     /// Set the video quality. `auto` lowers it while the video arrives late.
     Quality { level: Level },
+    /// Select the encoder. The robot keeps the choice across sessions.
+    Codec { codec: VideoCodec },
     /// Start or stop the robot's video feed, keeping the session open.
     Video {
         #[arg(value_parser = ["on", "off"])]
@@ -314,6 +316,7 @@ fn parse_control_line(line: &str) -> std::result::Result<Command, clap::Error> {
         }
         StreamCmd::Read { parameter } => Command::ReadParam(parameter),
         StreamCmd::Quality { level } => Command::Quality(level),
+        StreamCmd::Codec { codec } => Command::Codec(codec.encode_type()),
         StreamCmd::Video { state } => Command::Video(state == "on"),
         StreamCmd::Raw { hex } => Command::RawMavlink(hex::decode(hex.trim()).map_err(|e| {
             clap::Error::raw(clap::error::ErrorKind::InvalidValue, format!("{e}\n"))
@@ -371,6 +374,10 @@ mod tests {
         assert!(matches!(
             parse_control_line("quality auto").expect("quality"),
             Command::Quality(Level::Auto)
+        ));
+        assert!(matches!(
+            parse_control_line("codec h264").expect("codec"),
+            Command::Codec(0)
         ));
         assert!(parse_control_line("warp 9").is_err());
         assert!(parse_control_line("action not-an-action").is_err());
