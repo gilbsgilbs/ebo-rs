@@ -54,7 +54,7 @@ split-on-trailing-comma = false
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"
 pythonpath = "."
-testpaths = ["home-assistant/tests", "pairing"]
+testpaths = ["pairing", "home-assistant/tests"]
 
 [tool.mypy]
 strict = true
