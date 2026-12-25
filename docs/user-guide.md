@@ -125,9 +125,12 @@ ebo move stop
 # Actions (ebo action --help lists them all)
 ebo action dock
 ebo action undock
+ebo action shake                     # get free when stuck, off the dock only
+ebo action rush                      # dash forward, off the dock only
 ebo action eyes-on
-ebo action night-off
-ebo action patrol-on
+ebo action night-auto                # infrared light when it is dark
+ebo action patrol-on                 # drive around the room, for an hour at most
+ebo action patrol-off                # end it and go to the dock
 ebo action sleep
 
 # Raw MAVLink (hex) over RDT, see protocol.md
@@ -160,6 +163,9 @@ move <forward> <turn> [milliseconds]   # both axes in -1..=1, negatives allowed
 action <name>
 audio on|off                           # start or stop the robot's microphone feed
 video on|off                           # start or stop the camera, keeping the session
+set <parameter> <0-100>                # control-speed, audio-call_volume or audio-volume
+read <parameter>                       # log a stored setting, see protocol.md
+quality auto|high|medium|low           # auto lowers it while the video arrives late
 raw <hex>                              # a MAVLink frame, for probing
 stop
 quit
@@ -207,8 +213,8 @@ ffmpeg -i hello.mp3 -f alaw -ar 8000 -ac 1 hello.alaw
 * No Wi-Fi signal, and no obstacle telemetry, so "drive until something is in the
   way" cannot be built. The robot's own `control-auto_avoidance` setting is the
   only stopping mechanism, and its effect is unverified.
-* Patrol is only an on/off setting. Schedules exist in the protocol but not in
-  this client.
+* Patrols start now or not at all. Planned ones exist in the protocol but not in this
+  client. The robot needs the right time to patrol, and gets it from a time server.
 
 [protocol.md](protocol.md) lists what the robot understands beyond this client,
 and how to send it.

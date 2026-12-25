@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use tokio::time::{Instant, timeout};
 
 use super::iotc::{CHANNEL_SPEAKER, IotcReceiver, IotcSender};
+use crate::quality::Level;
 
 /// Video/audio data ready for the application.
 #[derive(Debug, Clone)]
@@ -25,6 +26,9 @@ pub enum Media {
         data: Vec<u8>,
         codec: u8,
         keyframe: bool,
+        /// Milliseconds since the robot's timestamp. Both clocks differ, so only
+        /// changes have a meaning.
+        delay: u32,
     },
     /// Compressed audio frame (G.711 on the EBO SE).
     Audio { data: Vec<u8>, codec: u8, flags: u8 },
@@ -517,6 +521,16 @@ impl AvSession {
         };
         let channel = u64::from(CHANNEL_SPEAKER).to_le_bytes();
         self.send_io(io_type, &channel).await
+    }
+
+    /// Set the quality of the video.
+    ///
+    /// # Errors
+    /// Returns an error if the `IOCtrl` cannot be sent.
+    pub async fn quality(&mut self, level: Level) -> Result<()> {
+        let (channel, bitrate) = level.pair();
+        self.send_io(IOTYPE_QUALITY_SET, &quality_set_payload(channel, bitrate))
+            .await
     }
 
     /// Start or stop the robot's video feed. Status and control keep flowing
@@ -1082,11 +1096,13 @@ impl VideoAssembler {
         }
         let trailer_at = data.len() - FRAME_INFO_LEN;
         let codec = data[trailer_at];
+        let stamp = u32::from_le_bytes(data[trailer_at + 12..][..4].try_into().ok()?);
         data.truncate(trailer_at);
         Some(Media::Video {
             data,
             codec,
             keyframe,
+            delay: unix_millis().wrapping_sub(stamp),
         })
     }
 
@@ -1305,6 +1321,7 @@ mod tests {
                 data,
                 codec,
                 keyframe,
+                ..
             } => {
                 assert_eq!(data, b"\0\0\0\x01keyframe");
                 assert_eq!(codec, 0x50);

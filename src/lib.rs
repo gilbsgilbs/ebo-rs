@@ -8,6 +8,7 @@ mod random;
 
 pub mod config;
 pub mod ebo;
+pub mod quality;
 pub mod robot;
 pub mod sps;
 pub mod tutk;

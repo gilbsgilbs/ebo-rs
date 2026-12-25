@@ -19,7 +19,8 @@ use tokio::task::JoinHandle;
 use ebo_rs::config::{Config, create_private};
 use ebo_rs::ebo::discover;
 use ebo_rs::ebo::mavlink::{self, ParamValue, Status};
-use ebo_rs::robot::{Action, Command, Event, Robot};
+use ebo_rs::quality::Level;
+use ebo_rs::robot::{Action, Command, Event, PATROL_ACTIVE, Robot};
 use ebo_rs::tutk::av::{
     Encoding, IOTYPE_ENCODING_GET, IOTYPE_ENCODING_GET_REPLY, IOTYPE_ENCODING_SET,
     IOTYPE_ENCODING_SET_REPLY, IOTYPE_QUALITY_GET, IOTYPE_QUALITY_GET_REPLY, IOTYPE_QUALITY_SET,
@@ -239,39 +240,6 @@ enum QualityCmd {
     Set { level: Level },
 }
 
-/// The ROLA app's EBO SE quality levels, as channel/bitrate pairs.
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum Level {
-    Auto,
-    High,
-    Medium,
-    Low,
-}
-
-impl Level {
-    fn pair(self) -> (i32, i32) {
-        match self {
-            Self::Auto => (0, 0),
-            Self::High => (1, 4096),
-            Self::Medium => (3, 1500),
-            Self::Low => (3, 768),
-        }
-    }
-
-    /// The level a channel/bitrate pair belongs to, if any.
-    fn name(channel: i32, bitrate: i32) -> Option<&'static str> {
-        [
-            (Self::Auto, "auto"),
-            (Self::High, "high"),
-            (Self::Medium, "medium"),
-            (Self::Low, "low"),
-        ]
-        .into_iter()
-        .find(|(level, _)| level.pair() == (channel, bitrate))
-        .map(|(_, name)| name)
-    }
-}
-
 /// Parse a `0x`-prefixed or bare hexadecimal `IOCtrl` type.
 fn parse_io_type(value: &str) -> Result<u32> {
     let text = value.trim();
@@ -376,6 +344,9 @@ enum Task {
     },
 }
 
+/// The parameters `set` accepts, as `group-key`.
+const LEVELS: [&str; 3] = ["control-speed", "audio-call_volume", "audio-volume"];
+
 /// Interactive commands accepted by `ebo stream` on stdin.
 #[derive(Debug, clap::Subcommand)]
 enum StreamCmd {
@@ -405,6 +376,17 @@ enum StreamCmd {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
+    /// Write one of the robot's levels, 0 to 100.
+    Set {
+        #[arg(value_parser = LEVELS)]
+        parameter: String,
+        #[arg(value_parser = level_parser)]
+        level: f32,
+    },
+    /// Ask for a parameter, which is then logged as `<parameter> = <value>`.
+    Read { parameter: String },
+    /// Set the video quality. `auto` lowers it while the video arrives late.
+    Quality { level: Level },
     /// Start or stop the robot's video feed, keeping the session open.
     Video {
         #[arg(value_parser = ["on", "off"])]
@@ -799,8 +781,8 @@ async fn quality_cmd(robot: &mut Robot, command: QualityCmd) -> Result<()> {
     .context("the robot did not answer the quality request")?;
     let quality = Quality::decode(&data).context("the quality reply was too short")?;
 
-    let named = |channel, bitrate| match Level::name(channel, bitrate) {
-        Some(name) => format!("{name} (channel {channel}, {bitrate} kbit/s)"),
+    let named = |channel, bitrate| match Level::from_pair((channel, bitrate)) {
+        Some(level) => format!("{level:?} (channel {channel}, {bitrate} kbit/s)").to_lowercase(),
         None => format!("channel {channel}, {bitrate} kbit/s"),
     };
     println!(
@@ -865,6 +847,7 @@ async fn snapshot_cmd(
             data,
             codec,
             keyframe: true,
+            ..
         }) => Some((data.clone(), *codec)),
         _ => None,
     })
@@ -969,6 +952,7 @@ async fn stats_cmd(robot: &mut Robot, seconds: u64) -> Result<()> {
             data,
             codec,
             keyframe: true,
+            ..
         }) = event
         {
             format = format.or(Some((codec, ebo_rs::sps::dimensions(codec, &data))));
@@ -1164,7 +1148,7 @@ async fn stream_cmd(
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             event = robot.next_event() => match event? {
-                Event::Media(Media::Video { mut data, codec, keyframe }) => {
+                Event::Media(Media::Video { mut data, codec, keyframe, .. }) => {
                     // The robot re-encodes when the quality level or the
                     // encoder changes, so this is reported on every change,
                     // not just once. Only a keyframe carries the parameter set
@@ -1199,6 +1183,7 @@ async fn stream_cmd(
                 }
                 Event::Status(Status::Battery(b)) => tracing::info!("battery {}% charge={} {:.2}V", b.percent, b.charge, b.volts),
                 Event::Status(Status::Param { id, value }) => tracing::info!("{id} = {value}"),
+                Event::Status(Status::Patrol { enabled, .. }) => tracing::info!("{PATROL_ACTIVE} = {}", u8::from(enabled)),
                 Event::IoCtrl { io_type, data } => tracing::debug!(
                     io_type = format!("0x{io_type:04x}"),
                     payload = %hex::encode(&data),
@@ -1248,6 +1233,18 @@ fn parse_control_line(line: &str) -> std::result::Result<Command, clap::Error> {
         },
         StreamCmd::Action { action } => Command::Action(action),
         StreamCmd::Audio { state } => Command::Audio(state == "on"),
+        StreamCmd::Set { parameter, level } => {
+            let (group, key) = parameter
+                .split_once('-')
+                .expect("every level is a group-key");
+            Command::SetParam {
+                group: group.to_string(),
+                key: key.to_string(),
+                value: ParamValue::Number(level),
+            }
+        }
+        StreamCmd::Read { parameter } => Command::ReadParam(parameter),
+        StreamCmd::Quality { level } => Command::Quality(level),
         StreamCmd::Video { state } => Command::Video(state == "on"),
         StreamCmd::Raw { hex } => Command::RawMavlink(hex::decode(hex.trim()).map_err(|e| {
             clap::Error::raw(clap::error::ErrorKind::InvalidValue, format!("{e}\n"))
@@ -1288,6 +1285,23 @@ mod tests {
         assert!(matches!(
             parse_control_line("video off").expect("video"),
             Command::Video(false)
+        ));
+        for parameter in LEVELS {
+            assert!(matches!(
+                parse_control_line(&format!("set {parameter} 40")).expect("set"),
+                Command::SetParam { group, key, value: ParamValue::Number(40.0) }
+                    if format!("{group}-{key}") == parameter
+            ));
+        }
+        assert!(parse_control_line("set control-speed 101").is_err());
+        assert!(parse_control_line("set power-sleep 1").is_err());
+        assert!(matches!(
+            parse_control_line("read power-sleep").expect("read"),
+            Command::ReadParam(id) if id == "power-sleep"
+        ));
+        assert!(matches!(
+            parse_control_line("quality auto").expect("quality"),
+            Command::Quality(Level::Auto)
         ));
         assert!(parse_control_line("warp 9").is_err());
         assert!(parse_control_line("action not-an-action").is_err());

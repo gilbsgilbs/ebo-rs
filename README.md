@@ -13,7 +13,7 @@ ebo wifi "My network" --png code.png
 ```
 
 * [User guide](docs/user-guide.md): setup, configuration, every command
-* [Home Assistant](home-assistant/README.md): live video, a joystick, automations
+* [Home Assistant](home-assistant/README.md): live video and sound, a joystick, automations
 * [Protocol](docs/protocol.md): everything known about it, including what this
   client does not use
 
@@ -27,7 +27,8 @@ ebo wifi "My network" --png code.png
 | Speaker | Plays files and live sound, G.711 A-law. Volume verified on the robot |
 | Drive, dock, undock | The robot acknowledges every command. It finds its dock by itself |
 | Night vision, speed level | Verified on the robot |
-| Eyes, obstacle avoidance, fall arrest, patrol, sleep | Accepted by the robot, effect not observed |
+| Patrol | Drives around the room and returns to its dock. The robot needs a time server |
+| Eyes, obstacle avoidance, fall arrest, sleep | Accepted by the robot, effect not observed |
 | Battery | Percentage, charging flag, voltage |
 | Wi-Fi change | A QR code that the robot scans |
 | First pairing | Needs the ROLA app once |

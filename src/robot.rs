@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use tokio::sync::mpsc;
@@ -10,6 +10,7 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, interval};
 
 use crate::config::Config;
 use crate::ebo::mavlink::{self, ParamValue};
+use crate::quality::{Adaptive, Level};
 use crate::tutk::av::{AvEvent, AvSession, Media};
 use crate::tutk::iotc::Iotc;
 use crate::tutk::rdt::RdtChannel;
@@ -35,8 +36,16 @@ const UNACKED_CONTROL_WARN: u64 = 8;
 const DOCK_FRAMES: u32 = 5;
 const DOCK_EVERY: Duration = Duration::from_millis(150);
 /// `undock` is a short forward pulse.
-const UNDOCK_SPEED: f32 = 0.5;
-const UNDOCK_PULSE: Duration = Duration::from_millis(300);
+const UNDOCK_SPEED: f32 = 0.6;
+const UNDOCK_PULSE: Duration = Duration::from_millis(800);
+
+/// The robot's offset from UTC in seconds. It plans patrols in its local time.
+const TIMEZONE: &str = "time-timezone";
+/// What [`Command::ReadParam`] takes for the patrol, which is not a parameter.
+pub const PATROL_ACTIVE: &str = "patrol-active";
+/// A patrol that nobody stops ends after this many minutes. The robot ends it at the
+/// first minute that equals the end's, whatever the hour.
+const PATROL_MINUTES: u32 = 59;
 
 /// A control command for the robot.
 #[derive(Debug, Clone)]
@@ -59,6 +68,9 @@ pub enum Command {
         key: String,
         value: ParamValue,
     },
+    /// Ask for a parameter, as `group-key`. The answer is a
+    /// [`mavlink::Status::Param`].
+    ReadParam(String),
     /// Start or stop the robot's audio feed. Reports no `CommandDone`: an AV
     /// `IOCtrl` is not acknowledged.
     Audio(bool),
@@ -68,6 +80,9 @@ pub enum Command {
     /// Start or stop the robot's video feed, keeping the session. Reports no
     /// `CommandDone`, like [`Command::Audio`].
     Video(bool),
+    /// Set the video quality. [`Level::Auto`] keeps the video on time. Reports no
+    /// `CommandDone`, like [`Command::Audio`].
+    Quality(Level),
     /// Ask the event loop to stop.
     Quit,
 }
@@ -76,15 +91,24 @@ pub enum Command {
 pub enum Action {
     Dock,
     Undock,
+    /// Shake to get free when stuck.
+    Shake,
+    /// Dash forward.
+    Rush,
     EyesOn,
     EyesOff,
+    /// Infrared light when it is dark.
+    NightAuto,
     NightOn,
     NightOff,
     AvoidOn,
     AvoidOff,
     FallOn,
     FallOff,
+    /// Drive around the room until stopped, for an hour at most. It needs the right
+    /// time, which the robot gets from a time server.
     PatrolOn,
+    /// End the patrol and go to the dock.
     PatrolOff,
     Sleep,
     Wake,
@@ -92,11 +116,14 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order the CLI lists them.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 17] = [
         Self::Dock,
         Self::Undock,
+        Self::Shake,
+        Self::Rush,
         Self::EyesOn,
         Self::EyesOff,
+        Self::NightAuto,
         Self::NightOn,
         Self::NightOff,
         Self::AvoidOn,
@@ -115,8 +142,11 @@ impl Action {
         match self {
             Self::Dock => "dock",
             Self::Undock => "undock",
+            Self::Shake => "shake",
+            Self::Rush => "rush",
             Self::EyesOn => "eyes-on",
             Self::EyesOff => "eyes-off",
+            Self::NightAuto => "night-auto",
             Self::NightOn => "night-on",
             Self::NightOff => "night-off",
             Self::AvoidOn => "avoid-on",
@@ -132,29 +162,34 @@ impl Action {
 
     /// Every action's name, for building a CLI parser or listing the choices.
     #[must_use]
-    pub fn names() -> [&'static str; 14] {
+    pub fn names() -> [&'static str; 17] {
         Self::ALL.map(Self::name)
     }
 
-    fn param(self) -> Option<(&'static str, &'static str, ParamValue)> {
+    /// The frame that carries out the action, or begins to, if a single one does.
+    fn frame(self) -> Option<Vec<u8>> {
         use ParamValue::{Number, Switch};
 
-        Some(match self {
+        let (group, key, value) = match self {
+            Self::Dock | Self::Undock => return None,
+            Self::Shake => return Some(mavlink::command_frame(mavlink::CMD_SHAKE)),
+            Self::Rush => return Some(mavlink::command_frame(mavlink::CMD_RUSH)),
+            Self::PatrolOn => return Some(mavlink::param_read_frame(TIMEZONE)),
+            Self::PatrolOff => return Some(mavlink::patrol_list_frame()),
             Self::EyesOn => ("display", "enable", Switch(true)),
             Self::EyesOff => ("display", "enable", Switch(false)),
             // video-night_vision is 0 auto, 1 day, 2 night.
+            Self::NightAuto => ("video", "night_vision", Number(0.0)),
             Self::NightOn => ("video", "night_vision", Number(2.0)),
             Self::NightOff => ("video", "night_vision", Number(1.0)),
             Self::AvoidOn => ("control", "auto_avoidance", Switch(true)),
             Self::AvoidOff => ("control", "auto_avoidance", Switch(false)),
             Self::FallOn => ("control", "fallarrest", Switch(true)),
             Self::FallOff => ("control", "fallarrest", Switch(false)),
-            Self::PatrolOn => ("security_patrol", "enable", Switch(true)),
-            Self::PatrolOff => ("security_patrol", "enable", Switch(false)),
             Self::Sleep => ("power", "sleep", Switch(true)),
             Self::Wake => ("power", "sleep", Switch(false)),
-            Self::Dock | Self::Undock => return None,
-        })
+        };
+        Some(mavlink::param_set_frame(group, key, value))
     }
 }
 
@@ -226,6 +261,8 @@ enum Pending {
         every: Duration,
         next: Instant,
     },
+    /// Waiting for the answer that a patrol needs to start or to end.
+    Patrol { start: bool, deadline: Instant },
     /// All frames sent; waiting for the robot to acknowledge one of them.
     Confirm {
         deadline: Instant,
@@ -261,6 +298,7 @@ pub struct Robot {
     cmd_rx: mpsc::Receiver<Command>,
     tick: Interval,
     pending: Option<Pending>,
+    adaptive: Option<Adaptive>,
     last_av_keepalive: Instant,
     last_rdt_keepalive: Instant,
     reported_dead_control: bool,
@@ -328,6 +366,7 @@ impl Robot {
                 cmd_rx,
                 tick,
                 pending: None,
+                adaptive: None,
                 last_av_keepalive: now,
                 last_rdt_keepalive: now,
                 reported_dead_control: false,
@@ -359,7 +398,10 @@ impl Robot {
                     }
                 }
                 event = self.av.next_event() => return Ok(match event? {
-                    AvEvent::Media(media) => Event::Media(media),
+                    AvEvent::Media(media) => {
+                        self.adapt_quality(&media).await?;
+                        Event::Media(media)
+                    }
                     AvEvent::IoCtrl { io_type, data } => Event::IoCtrl { io_type, data },
                 }),
                 served = self.speaker.serve() => served?,
@@ -367,6 +409,7 @@ impl Robot {
                     if let Some(payload) = status?
                         && let Some(event) = decode_status(&payload)
                     {
+                        self.follow_patrol(&event).await?;
                         return Ok(event);
                     }
                 }
@@ -405,6 +448,79 @@ impl Robot {
             self.av.speaker(false).await?;
         }
         self.av.stop().await
+    }
+
+    /// Send what begins an action, and return what is left to do.
+    async fn start_action(&mut self, action: Action, now: Instant) -> Result<Pending> {
+        let Some(frame) = action.frame() else {
+            return Ok(match action {
+                Action::Undock => Pending::Motion {
+                    forward: UNDOCK_SPEED,
+                    turn: 0.0,
+                    until: now + UNDOCK_PULSE,
+                },
+                _ => dock(now),
+            });
+        };
+        self.rdt.send(&frame).await?;
+        let deadline = now + ACK_TIMEOUT;
+        Ok(match action {
+            Action::PatrolOn | Action::PatrolOff => Pending::Patrol {
+                start: action == Action::PatrolOn,
+                deadline,
+            },
+            _ => Pending::Confirm {
+                deadline,
+                acked_before: self.acked_before_command,
+            },
+        })
+    }
+
+    /// Start or end the patrol with the answer it waited for, and delete the ones that
+    /// are over, which the robot keeps.
+    async fn follow_patrol(&mut self, event: &Event) -> Result<()> {
+        let start = match self.pending {
+            Some(Pending::Patrol { start, .. }) => Some(start),
+            _ => None,
+        };
+        let now = Instant::now();
+        match event {
+            Event::Status(mavlink::Status::Param { id, value })
+                if id == TIMEZONE && start == Some(true) =>
+            {
+                let minute = minute_of_day(*value);
+                let acked_before = self.rdt.acknowledged();
+                self.rdt
+                    .send(&mavlink::patrol_set_frame(minute, minute + PATROL_MINUTES))
+                    .await?;
+                self.pending = Some(Pending::Confirm {
+                    deadline: now + ACK_TIMEOUT,
+                    acked_before,
+                });
+            }
+            Event::Status(mavlink::Status::Patrol { id, enabled }) => {
+                let end = start == Some(false);
+                if *id != 0 && (end || !enabled) {
+                    self.rdt.send(&mavlink::patrol_delete_frame(*id)).await?;
+                }
+                if end {
+                    self.pending = Some(dock(now));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Change the quality when the video gets late, or stops being late.
+    async fn adapt_quality(&mut self, media: &Media) -> Result<()> {
+        if let (Media::Video { delay, .. }, Some(adaptive)) = (media, &mut self.adaptive)
+            && let Some(level) = adaptive.frame(Instant::now(), *delay)
+        {
+            tracing::info!("video quality set to {level:?}");
+            self.av.quality(level).await?;
+        }
+        Ok(())
     }
 
     /// Step whatever is due: a timed command, the keepalives, a stream-start
@@ -479,6 +595,15 @@ impl Robot {
                 *next = now + *every;
                 (frame.clone(), *left == 0)
             }
+            Pending::Patrol { deadline, .. } => {
+                let late = now >= *deadline;
+                if late {
+                    self.pending = None;
+                }
+                return Ok(late.then_some(Event::CommandDone {
+                    acknowledged: false,
+                }));
+            }
             Pending::Confirm {
                 deadline,
                 acked_before,
@@ -533,10 +658,25 @@ impl Robot {
                 self.av.video(on).await?;
                 return Ok(None);
             }
+            Command::Quality(level) => {
+                self.adaptive = (level == Level::Auto).then(|| Adaptive::new(now));
+                let level = self.adaptive.as_ref().map_or(level, |_| Adaptive::START);
+                self.av.quality(level).await?;
+                return Ok(None);
+            }
             Command::SetParam { group, key, value } => {
                 self.rdt
                     .send(&mavlink::param_set_frame(&group, &key, value))
                     .await?;
+            }
+            Command::ReadParam(id) => {
+                let frame = if id == PATROL_ACTIVE {
+                    mavlink::patrol_list_frame()
+                } else {
+                    mavlink::param_read_frame(&id)
+                };
+                self.rdt.send(&frame).await?;
+                return Ok(None);
             }
             Command::Move {
                 forward,
@@ -548,31 +688,11 @@ impl Robot {
                     turn,
                     until: now + Duration::from_millis(duration_ms),
                 });
-                return Ok(None);
-            }
-            Command::Action(Action::Undock) => {
-                self.pending = Some(Pending::Motion {
-                    forward: UNDOCK_SPEED,
-                    turn: 0.0,
-                    until: now + UNDOCK_PULSE,
-                });
-                return Ok(None);
-            }
-            Command::Action(Action::Dock) => {
-                self.pending = Some(Pending::Repeat {
-                    frame: mavlink::command_frame(mavlink::CMD_DOCK),
-                    left: DOCK_FRAMES,
-                    every: DOCK_EVERY,
-                    next: now,
-                });
-                return Ok(None);
+                return self.step_pending(now).await;
             }
             Command::Action(action) => {
-                if let Some((group, key, value)) = action.param() {
-                    self.rdt
-                        .send(&mavlink::param_set_frame(group, key, value))
-                        .await?;
-                }
+                self.pending = Some(self.start_action(action, now).await?);
+                return Ok(None);
             }
         }
         self.pending = Some(Pending::Confirm {
@@ -580,6 +700,28 @@ impl Robot {
             acked_before: self.acked_before_command,
         });
         Ok(None)
+    }
+}
+
+/// The current minute of the robot's day, `offset` seconds from UTC.
+fn minute_of_day(offset: f32) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "whole seconds within a day"
+    )]
+    let offset = offset as i64;
+    let utc = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |now| now.as_secs().cast_signed());
+    u32::try_from((utc + offset).rem_euclid(86400) / 60).unwrap_or_default()
+}
+
+fn dock(now: Instant) -> Pending {
+    Pending::Repeat {
+        frame: mavlink::command_frame(mavlink::CMD_DOCK),
+        left: DOCK_FRAMES,
+        every: DOCK_EVERY,
+        next: now,
     }
 }
 
@@ -626,14 +768,20 @@ mod tests {
         assert!(err.contains("eyes-on"), "{err}");
     }
 
-    /// Dock and undock are driven as timed sequences, so they have no
-    /// parameter; everything else must map to one.
     #[test]
-    fn only_dock_and_undock_lack_a_parameter() {
+    fn only_docking_and_undocking_take_several_frames() {
         for action in Action::ALL {
             let expected = matches!(action, Action::Dock | Action::Undock);
-            assert_eq!(action.param().is_none(), expected, "{action}");
+            assert_eq!(action.frame().is_none(), expected, "{action}");
         }
+    }
+
+    #[test]
+    fn a_day_has_minutes_on_both_sides_of_utc() {
+        let utc = minute_of_day(0.0);
+        let difference = |offset| (minute_of_day(offset) + 1440 - utc) % 1440;
+        assert!((60..=61).contains(&difference(3600.0)));
+        assert!((1140..=1141).contains(&difference(-18000.0)));
     }
 
     /// A dock sequence must not count as driving, or shutdown cancels it.

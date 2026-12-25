@@ -9,18 +9,29 @@
 pub const MSG_CHANGE_WIFI: u8 = 14;
 pub const MSG_UID_REQUEST: u8 = 16;
 pub const MSG_UID_REPORT: u32 = 17;
+pub const MSG_TASK_LIST: u8 = 153;
+/// One stored task, sent for a list and after a change.
+pub const MSG_TASK: u32 = 154;
+pub const MSG_TASK_SET: u8 = 155;
+pub const MSG_TASK_COMMAND: u8 = 156;
 pub const MSG_COMMAND: u8 = 200;
 pub const MSG_MOTOR: u8 = 202;
 pub const MSG_BATTERY_STATUS: u32 = 207;
+pub const MSG_PARAM_READ: u8 = 226;
 pub const MSG_PARAM_SET: u8 = 229;
-/// The robot's reply to a `MSG_PARAM_SET`, echoing the stored value.
+/// The robot's reply to a `MSG_PARAM_READ` with the stored value, and to a
+/// `MSG_PARAM_SET` with the value it was sent.
 pub const MSG_PARAM_VALUE: u32 = 228;
 
 /// CRC extras, one per message, as defined by the dialect.
 const CRC_CHANGE_WIFI: u8 = 140;
 const CRC_UID_REQUEST: u8 = 37;
+const CRC_TASK_LIST: u8 = 250;
+const CRC_TASK_SET: u8 = 84;
+const CRC_TASK_COMMAND: u8 = 208;
 const CRC_COMMAND: u8 = 196;
 const CRC_MOTOR: u8 = 211;
+const CRC_PARAM_READ: u8 = 100;
 const CRC_PARAM_SET: u8 = 208;
 
 /// Trailing CRC length, common to v1 and v2.
@@ -146,6 +157,25 @@ pub enum ParamValue {
     Number(f32),
 }
 
+/// A parameter's name, as its fixed-width field.
+fn param_id(id: &str) -> [u8; 32] {
+    let mut field = [0u8; 32];
+    let n = id.len().min(field.len());
+    field[..n].copy_from_slice(&id.as_bytes()[..n]);
+    field
+}
+
+/// Ask for the stored value of a parameter, e.g. `display-enable`.
+#[must_use]
+pub fn param_read_frame(id: &str) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(36);
+    payload.extend_from_slice(&(-1i16).to_le_bytes());
+    payload.push(255);
+    payload.push(3);
+    payload.extend_from_slice(&param_id(id));
+    frame(MSG_PARAM_READ, &payload, CRC_PARAM_READ)
+}
+
 /// A named parameter write (`group-key = value`), e.g. `display-enable`.
 #[must_use]
 pub fn param_set_frame(group: &str, key: &str, value: ParamValue) -> Vec<u8> {
@@ -153,15 +183,11 @@ pub fn param_set_frame(group: &str, key: &str, value: ParamValue) -> Vec<u8> {
         ParamValue::Switch(on) => (f32::from(u8::from(on)), 11),
         ParamValue::Number(number) => (number, 6),
     };
-    let id = format!("{group}-{key}");
     let mut payload = Vec::with_capacity(39);
     payload.extend_from_slice(&value.to_le_bytes());
     payload.push(255);
     payload.push(3);
-    let mut pid = [0u8; 32];
-    let n = id.len().min(32);
-    pid[..n].copy_from_slice(&id.as_bytes()[..n]);
-    payload.extend_from_slice(&pid);
+    payload.extend_from_slice(&param_id(&format!("{group}-{key}")));
     payload.push(param_type);
     frame(MSG_PARAM_SET, &payload, CRC_PARAM_SET)
 }
@@ -174,6 +200,37 @@ pub fn command_frame(command: u16) -> Vec<u8> {
     payload.push(255);
     payload.push(1);
     frame(MSG_COMMAND, &payload, CRC_COMMAND)
+}
+
+/// The type of the tasks that patrol the room.
+const TASK_PATROL: u8 = 2;
+/// The task command that deletes one.
+const TASK_DELETE: u8 = 1;
+
+/// Ask for the stored patrols. The robot answers with one [`Status::Patrol`] each.
+#[must_use]
+pub fn patrol_list_frame() -> Vec<u8> {
+    frame(MSG_TASK_LIST, &[TASK_PATROL], CRC_TASK_LIST)
+}
+
+/// Store a patrol that runs once, between two minutes of the robot's day.
+#[must_use]
+pub fn patrol_set_frame(start: u32, end: u32) -> Vec<u8> {
+    let time = |minute: u32| [(minute / 60 % 24) as u8, (minute % 60) as u8];
+    // The robot gives a new task its id, and leaves the parameters unused.
+    let mut payload = vec![0u8; 28];
+    payload.extend([TASK_PATROL, 1, 0]);
+    payload.extend(time(start));
+    payload.extend(time(end));
+    frame(MSG_TASK_SET, &payload, CRC_TASK_SET)
+}
+
+/// Delete a stored patrol, which also ends it.
+#[must_use]
+pub fn patrol_delete_frame(id: i32) -> Vec<u8> {
+    let mut payload = id.to_le_bytes().to_vec();
+    payload.extend([TASK_PATROL, TASK_DELETE]);
+    frame(MSG_TASK_COMMAND, &payload, CRC_TASK_COMMAND)
 }
 
 /// Make the robot scan the QR code of another Wi-Fi network.
@@ -193,6 +250,8 @@ pub fn uid_request_frame(user_id: &str) -> Vec<u8> {
 }
 
 pub const CMD_DOCK: u16 = 40154;
+pub const CMD_SHAKE: u16 = 40129;
+pub const CMD_RUSH: u16 = 40116;
 
 /// Battery/status parsed from an inbound `MAVLink` stream.
 ///
@@ -217,6 +276,11 @@ pub enum Status {
         id: String,
         value: f32,
     },
+    /// A stored patrol that runs once. Id 0 means that there is none.
+    Patrol {
+        id: i32,
+        enabled: bool,
+    },
 }
 
 impl Status {
@@ -235,6 +299,17 @@ impl Status {
                 id: c_string(&frame.payload[8..40]),
                 value: read_f32(frame.payload, 0),
             }),
+            // [0..4] id, [28] type, [29] count, [30] index, [31] enabled, [32] weekdays.
+            MSG_TASK
+                if frame.payload.len() >= 33
+                    && frame.payload[28] == TASK_PATROL
+                    && frame.payload[32] == 0 =>
+            {
+                Some(Self::Patrol {
+                    id: i32::from_le_bytes(frame.payload[..4].try_into().ok()?),
+                    enabled: frame.payload[31] == 1,
+                })
+            }
             _ => None,
         }
     }
@@ -328,6 +403,16 @@ mod tests {
             "fe04000000c8da9cff01579f"
         );
         assert_eq!(hex::encode(change_wifi_frame()), "fe010000000e0025b2");
+    }
+
+    /// The robot answered this frame with its stored speed.
+    #[test]
+    fn param_read_layout() {
+        assert_eq!(
+            hex::encode(param_read_frame("control-speed")),
+            "fe24000000e2ffffff03636f6e74726f6c2d7370656564\
+             000000000000000000000000000000000000000362"
+        );
     }
 
     #[test]
@@ -440,5 +525,47 @@ mod tests {
         assert_eq!(f[5], MSG_UID_REQUEST);
         assert_eq!(&f[6..12], b"350956");
         assert_eq!(f.len(), 8 + 65);
+    }
+
+    /// The frames that a robot accepted, and its answers to them.
+    #[test]
+    fn patrol_messages() {
+        assert_eq!(
+            hex::encode(patrol_set_frame(3 * 60 + 49, 3 * 60 + 52)),
+            format!("fe230000009b{}02010003310334b2bc", "00".repeat(28))
+        );
+        assert_eq!(hex::encode(patrol_list_frame()), "fe0100000099025892");
+        assert_eq!(
+            hex::encode(patrol_delete_frame(1)),
+            "fe060000009c0100000002012cd6"
+        );
+
+        let decode = |payload: &str| {
+            let payload = hex::decode(payload).expect("hex");
+            Status::decode(&Frame {
+                msgid: MSG_TASK,
+                payload: &payload,
+            })
+        };
+        let parameters = "00".repeat(24);
+        assert_eq!(
+            decode(&format!("01000000{parameters}020100010003360337")),
+            Some(Status::Patrol {
+                id: 1,
+                enabled: true
+            })
+        );
+        assert_eq!(
+            decode(&format!("01000000{parameters}020100000003360337")),
+            Some(Status::Patrol {
+                id: 1,
+                enabled: false
+            })
+        );
+        // One that repeats every day belongs to the app.
+        assert_eq!(
+            decode(&format!("01000000{parameters}020100017f03360337")),
+            None
+        );
     }
 }

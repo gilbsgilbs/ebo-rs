@@ -127,7 +127,7 @@ prints the reply. A reply has the request's type plus one.
 | `0x9902`, `0x9903` | Start, stop a recording, stored on the robot | A |
 | `0x0350`, `0x0351` | Start, stop the speaker, see below | V |
 | `0x9928` | Choose the target of the tracking mode | A |
-| `0x9950` | List the stored files | A |
+| `0x9950`, `0x9952` | Open, close the channel that lists the stored files | A |
 
 The robot sends `0x0040` unasked. It never answers `0x0322`, `0x0325`, `0x0330`
 and `0x0344`, which are TUTK's standard stream, device and Wi-Fi queries.
@@ -176,10 +176,10 @@ Enabot's own, with 141 messages. These concern the EBO SE:
 | 14 | Change Wi-Fi | 140 | One zero byte | V |
 | 15 | System information | 91 | See below | V |
 | 16, 17 | Credentials request and report, over TCP 9990 | 37, - | | A |
-| 153 | List schedules | 250 | `type u8` | A |
-| 154 | Schedule | 88 | See below | A |
-| 155 | Set a schedule | 84 | See below | A |
-| 156, 157 | Schedule command and its result | 208, 195 | `id i32, type u8, request u8` | A |
+| 153 | List schedules | 250 | `type u8` | V |
+| 154 | Schedule | 88 | See below | V |
+| 155 | Set a schedule | 84 | See below | V |
+| 156, 157 | Schedule command and its result | 208, 195 | `id i32, type u8, request u8` | V |
 | 200 | Command | 196 | `command u16, 255, 1` | V |
 | 202 | Drive | 211 | `0 f32, -forward f32, turn f32, 0 f32, 0 u8`, repeated while moving | V |
 | 203 | Status | | `bits u32, ...`: bit 3 returning to the dock, bit 4 battery empty | A |
@@ -200,13 +200,16 @@ Message 200 carries a number:
 |---------|---------|----------|---|
 | 40154 | Go to the dock | `action dock` | V |
 | 40109 | Send the system information, message 15 | | V |
-| 40129 | Shake, the button that frees a stuck robot | | A |
+| 40129 | Shake, to get free when stuck. Ignored on the dock | `action shake` | V |
+| 40116 | Rush forward. Ignored on the dock | `action rush` | V |
+| 40115 | Rotate | | A |
+| 40164 to 40168 | Tricks: happy circle, run, excited, shake, monster | | A |
 | 40104 | Go and charge, after a low battery warning | | A |
 | 40113, 40114 | Laser on, off, on robots that have the module | | A |
-| 40156 | Report the state of the SD card | | A |
+| 40156 | Report the state of the SD card, as parameters in message 231 | | V |
 
-The app also sends 40112, 40115, 40116, 40120, 40130, 40131, 40150, 40155, 40157,
-40162 and 40164 to 40168. Their meaning is not established, so do not send them.
+The app also sends 40112, 40120, 40130, 40131, 40150, 40155, 40157 and 40162. Their
+meaning is not established, so do not send them.
 
 ### Parameters
 
@@ -218,11 +221,11 @@ stored.
 | Parameter | Type | Values | In `ebo` | |
 |-----------|------|--------|----------|---|
 | `control-speed` | number | 0 to 100, scales every movement | `speed set` | V |
-| `video-night_vision` | number | 0 auto, 1 day, 2 night | `action night-on`, `night-off` | V |
+| `video-night_vision` | number | 0 auto, 1 day, 2 night. Auto takes about 5 seconds to react | `action night-auto`, `night-on`, `night-off` | V |
 | `display-enable` | switch | Eyes | `action eyes-on`, `eyes-off` | A |
 | `control-auto_avoidance` | switch | Obstacle avoidance | `action avoid-on`, `avoid-off` | A |
 | `control-fallarrest` | switch | Fall arrest | `action fall-on`, `fall-off` | A |
-| `security_patrol-enable` | switch | Allow patrols, starts nothing by itself | `action patrol-on`, `patrol-off` | V |
+| `security_patrol-enable` | switch | Allow patrols, starts nothing by itself | | V |
 | `power-sleep` | switch | Sleep | `action sleep`, `wake` | A |
 | `audio-call_volume` | number | 0 to 100, how loud the client's sound plays | `volume set` | V |
 | `audio-volume` | number | The robot's own sounds | | A |
@@ -253,13 +256,24 @@ stored.
 | 179 | 18 | MAC address |
 | 197 | 16 | IPv4 address |
 
-### Schedules (A)
+### Schedules
 
 The robot stores patrols (type 2) and skills (type 5). Setting one takes, in order:
 `id i32`, six parameters as `i32`, then as `u8` the type, enabled, a bit mask of
 weekdays, the start hour and minute, and the end hour and minute. A listed schedule
-has the count and its index between the type and enabled. The meaning of the six
-parameters is not established.
+has the count and its index between the type and enabled. A new schedule has id 0,
+and no weekday makes it run once. Request 1 of message 156 deletes one. The app
+leaves the six parameters at 0 for a patrol, which it makes three minutes long.
+
+A patrol starts in the minute of its start time, a few seconds after it is stored if that
+is the current minute (V). It ends at the first minute that equals that of its end time,
+whatever the hour, so it lasts 59 minutes at most (V). The robot then drives to its dock
+and keeps the schedule with enabled 0, without saying so. Deleting the schedule stops
+the patrol where it is.
+
+The robot has no battery for its clock, which starts in 1970 when it is switched on. It
+asks a time server every hour, and does not patrol before it gets an answer (V).
+Messages 0 and 1, which carry the time, only come back unchanged.
 
 ## Sending a message `ebo` has no command for
 
@@ -314,8 +328,8 @@ with all of these unreachable (V):
 |------|---|
 | `ebo.enabotserverintl.com` | Enabot's server, tried in four rounds before the local service starts |
 | `*.iotcplatform.com` | TUTK's servers, for remote access |
-| `www.linux.org` | Probably a connectivity check |
-| `*.pool.ntp.org`, `ntp1.aliyun.com`, `time.asia.apple.com` | Time |
+| `www.linux.org`, `www.freebsd.org` | Probably connectivity checks |
+| `*.pool.ntp.org`, `ntp1.aliyun.com`, `ntp.neu.edu.cn`, `time.asia.apple.com` | Time |
 
 ## Dead ends
 
