@@ -1,6 +1,7 @@
 """The component and its card in Home Assistant."""
 
-from conftest import docker
+from collections.abc import Callable
+
 from playwright.sync_api import Page, expect
 
 
@@ -11,15 +12,15 @@ def test_dock_button_follows_the_robot(card: Page) -> None:
     expect(card.locator("#dock")).to_be_hidden()
 
 
-def test_joystick(card: Page, container: str) -> None:
+def test_joystick(card: Page, execute: Callable[..., str]) -> None:
     card.locator("#pad").press("ArrowUp", delay=300)
     card.wait_for_timeout(500)
-    commands = docker("exec", container, "cat", "/config/commands.log")
+    commands = execute("cat", "/config/commands.log")
     assert "move 1.0 0.0 400" in commands
     assert "move 0.0 0.0 50" in commands
 
 
-def test_photo_and_recording(card: Page, container: str) -> None:
+def test_photo_and_recording(card: Page, execute: Callable[..., str]) -> None:
     card.locator("#photo").click()
     expect(card.locator("#photo")).to_be_enabled()
     record = card.locator("#record")
@@ -27,7 +28,7 @@ def test_photo_and_recording(card: Page, container: str) -> None:
     card.wait_for_timeout(3000)
     record.click()
     expect(record).to_have_attribute("aria-pressed", "false")
-    files = docker("exec", container, "ls", "/media/ebo")
+    files = execute("ls", "/media/ebo")
     assert ".jpg" in files
     assert ".mp4" in files
 

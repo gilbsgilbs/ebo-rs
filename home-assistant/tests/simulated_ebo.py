@@ -36,8 +36,8 @@ Thread(target=report_battery, daemon=True).start()
 sound = sys.argv[sys.argv.index("--audio-out") + 1]
 pipe = int(Path(sound).name)
 players = [
-    subprocess.Popen(VIDEO.split()),
-    subprocess.Popen([*SOUND.split(), sound], pass_fds=[pipe]),
+    subprocess.Popen(VIDEO.split()),  # noqa: S603
+    subprocess.Popen([*SOUND.split(), sound], pass_fds=[pipe]),  # noqa: S603
 ]
 with Path("/config/commands.log").open("a", buffering=1) as log:
     for line in sys.stdin:

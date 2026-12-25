@@ -1,6 +1,7 @@
 """Home Assistant in Docker, with the component and a simulated robot."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from functools import partial
 from importlib.metadata import version
 import json
 from pathlib import Path
@@ -20,7 +21,8 @@ COMPONENT = "custom_components/ebo_rs"
 
 def docker(*args: str) -> str:
     """Run a Docker command and return its output."""
-    return subprocess.check_output(["docker", *args], text=True).strip()
+    output = subprocess.check_output(["docker", *args], text=True)  # noqa: S603, S607
+    return output.strip()
 
 
 def lan_address() -> str:
@@ -57,6 +59,12 @@ def container(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     )
     yield running
     docker("rm", "--force", "--volumes", running)
+
+
+@pytest.fixture
+def execute(container: str) -> Callable[..., str]:
+    """Run a command in the container of Home Assistant."""
+    return partial(docker, "exec", container)
 
 
 @pytest.fixture(scope="session")
