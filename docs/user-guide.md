@@ -5,6 +5,16 @@ credentials once, and no app, account or internet access afterwards.
 
 ## Install
 
+Download `ebo-x86_64` or `ebo-aarch64`, the one for ARM64, from the
+[latest release](https://github.com/gilbsgilbs/ebo-rs/releases/latest). Both run on any
+Linux:
+
+```bash
+install -m 755 ebo-x86_64 ~/.local/bin/ebo
+```
+
+Or build it from source:
+
 ```bash
 cargo build --release
 # binary: target/release/ebo

@@ -14,7 +14,7 @@ from homeassistant.helpers import config_validation as cv, service
 from homeassistant.helpers.typing import ConfigType
 
 from .const import DOMAIN
-from .coordinator import EboConfigEntry, EboCoordinator
+from .coordinator import EBO, EboConfigEntry, EboCoordinator
 from .talk import async_talk
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -37,6 +37,7 @@ _DURATION = probatio.All(probatio.Coerce(int), probatio.Range(min=50, max=5000))
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Register the actions and the dashboard card."""
+    await hass.async_add_executor_job(EBO.chmod, 0o755)
     websocket_api.async_register_command(hass, async_talk)
     url = f"/{DOMAIN}/{CARD}"
     card = Path(__file__).parent / CARD

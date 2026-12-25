@@ -2,9 +2,8 @@
 
 The `ebo_rs` integration, in `custom_components` at the root of the repository, adds the
 robot to Home Assistant: live video with sound, a joystick and a talk button, its battery,
-its settings, and actions for automations. It runs `ebo stream` as a child process and
-talks to it over stdin, stdout and stderr. The `ebo` executable reaches Home Assistant as
-a Python wheel, which Home Assistant installs because `manifest.json` names it.
+its settings, and actions for automations. It contains the `ebo` program for x86-64 and
+ARM64, runs `ebo stream` as a child process and talks to it over stdin, stdout and stderr.
 
 ![A dashboard with the live video, the joystick, and the robot's battery and settings](../docs/images/dashboard.png)
 
@@ -13,32 +12,40 @@ the configuration directory.
 
 ## Install
 
-1. From the root of the repository, build the two files that git does not hold, the
-   dashboard card and the wheel. This needs Docker only:
+1. In [HACS](https://hacs.xyz), open *Custom repositories* from the menu at the top right.
+   Add `https://github.com/gilbsgilbs/ebo-rs` with the type *Integration*.
 
-   ```bash
-   docker build -f home-assistant/Dockerfile -o custom_components/ebo_rs .
-   ```
+2. Find **Enabot EBO SE** in HACS, download it, and restart Home Assistant.
 
-2. Select H.264, which every browser plays. The robot remembers it:
+3. Copy `ebo.toml` to `/config/ebo.toml`. The [user guide](../docs/user-guide.md) explains
+   how to get that file. Set `robot_ip` in it to the address Home Assistant reaches the
+   robot at.
+
+4. Select H.264, which every browser plays. The robot remembers it. This uses the `ebo`
+   program, which the [user guide](../docs/user-guide.md#install) explains how to install:
 
    ```bash
    ebo codec set h264
    ```
 
-3. Copy the `custom_components/ebo_rs` folder of the repository to
-   `/config/custom_components/ebo_rs`, and `ebo.toml` to `/config/ebo.toml`. The
-   [user guide](../docs/user-guide.md) explains how to get that file. Set
-   `robot_ip` in it to the address Home Assistant reaches the robot at.
+5. Add **Enabot EBO SE** under *Settings > Devices & services*. The form asks for the path
+   of `ebo.toml`.
 
-4. Restart Home Assistant, then add **Enabot EBO SE** under *Settings > Devices
-   & services*. The form asks for the path of `ebo.toml`.
+### From source
 
-To update, build again, copy the folder again and restart.
+This replaces the two steps in HACS.
 
-On another architecture, change the wheel's name in `manifest.json` to the one
-the build prints. If `/config` is not the configuration directory, change the
-path there too.
+1. From the root of the repository, build the two files that git does not hold, the
+   dashboard card and the `ebo` program. This needs Docker only:
+
+   ```bash
+   docker build -f home-assistant/Dockerfile -o custom_components/ebo_rs .
+   ```
+
+2. Copy the `custom_components/ebo_rs` folder of the repository to
+   `/config/custom_components/ebo_rs`, and restart Home Assistant.
+
+To update, repeat these steps.
 
 ## Entities
 
@@ -246,8 +253,8 @@ logger:
     custom_components.ebo_rs: debug
 ```
 
-`ebo` is also available inside the container, with the same configuration:
+The component's `ebo` also runs by itself in the container, `ebo-aarch64` on ARM64:
 
 ```bash
-docker compose exec homeassistant ebo --config /config/ebo.toml status
+docker compose exec homeassistant /config/custom_components/ebo_rs/ebo-x86_64 --config /config/ebo.toml status
 ```

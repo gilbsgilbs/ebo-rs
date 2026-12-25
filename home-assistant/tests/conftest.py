@@ -5,6 +5,8 @@ from functools import partial
 from importlib.metadata import version
 import json
 from pathlib import Path
+import platform
+import shutil
 import socket
 import subprocess
 import time
@@ -36,27 +38,28 @@ def lan_address() -> str:
 def container(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     """Run Home Assistant in the version that uv.lock names."""
     changed = tmp_path_factory.mktemp("changed")
-    manifest = json.loads((ROOT / COMPONENT / "manifest.json").read_text())
-    (changed / "manifest.json").write_text(json.dumps({**manifest, "requirements": []}))
+    component = shutil.copytree(ROOT / COMPONENT, changed / COMPONENT)
+    program = component / f"ebo-{platform.machine()}"
+    shutil.copyfile(TESTS / "simulated_ebo.py", program)
+    program.chmod(0o644)
     go2rtc = (ROOT / "home-assistant/go2rtc.sh").read_text()
     (changed / "run").write_text(go2rtc.replace("192.168.1.10", lan_address()))
     (changed / "run").chmod(0o755)
     files = {
-        ROOT / COMPONENT: f"/config/{COMPONENT}",
-        changed / "manifest.json": f"/config/{COMPONENT}/manifest.json",
         changed / "run": "/etc/services.d/go2rtc/run",
         ROOT / "ebo.toml.example": "/config/ebo.toml",
         ROOT / "home-assistant/dashboard.yaml": "/config/dashboard.yaml",
         TESTS / "configuration.yaml": "/config/configuration.yaml",
         TESTS / "living-room.mp4": "/living-room.mp4",
-        TESTS / "simulated_ebo.py": "/usr/local/bin/ebo",
     }
     running = docker(
-        *("run", "--detach", "--publish", "127.0.0.1::8123"),
+        *("create", "--publish", "127.0.0.1::8123"),
         *("--publish", "18555:18555", "--publish", "18555:18555/udp"),
         *(f"--volume={file}:{path}:ro" for file, path in files.items()),
         f"ghcr.io/home-assistant/home-assistant:{version('homeassistant')}",
     )
+    docker("cp", str(changed / "custom_components"), f"{running}:/config")
+    docker("start", running)
     yield running
     docker("rm", "--force", "--volumes", running)
 

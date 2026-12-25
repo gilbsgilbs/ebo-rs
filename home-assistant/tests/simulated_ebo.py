@@ -1,4 +1,4 @@
-#!/usr/local/bin/python3
+#!/usr/local/bin/python3 -P
 """Stands in for `ebo stream`, with a robot in a living room.
 
 living-room.mp4 is a view through the panorama "Lythwood Lounge" by Greg Zaal, which

@@ -9,16 +9,14 @@ RUN npm ci
 COPY home-assistant/card ./
 RUN npm run build
 
-# Home Assistant's image is Alpine too, and its C library is musl.
-FROM rust:1-alpine AS wheel
-RUN apk add --no-cache maturin musl-dev
+FROM rust:1-alpine AS program
+RUN apk add --no-cache musl-dev
 WORKDIR /src
-COPY Cargo.* LICENSE README.md pyproject.toml ./
-COPY docs/pypi.md docs/
+COPY Cargo.* ./
 COPY src src
 RUN --mount=type=cache,target=target --mount=type=cache,target=/usr/local/cargo/registry \
-  maturin build --release --locked --compatibility musllinux_1_2 --out /wheel
+  cargo build --release --locked && install -D target/release/ebo "/program/ebo-$(uname -m)"
 
 FROM scratch
 COPY --from=card /src/custom_components/ebo_rs /
-COPY --from=wheel /wheel /
+COPY --from=program /program /

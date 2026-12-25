@@ -7,5 +7,5 @@
 *.g711
 *.whl
 node_modules/
-/custom_components/ebo_rs/ebo-rs-card.js
+/custom_components/ebo_rs/ebo-*
 __pycache__/

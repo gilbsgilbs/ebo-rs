@@ -8,8 +8,6 @@
   "integration_type": "device",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/gilbsgilbs/ebo-rs/issues",
-  "requirements": [
-    "ebo-rs@file:///config/custom_components/ebo_rs/ebo_rs-0.1.0-py3-none-musllinux_1_2_x86_64.whl"
-  ],
+  "requirements": [],
   "version": "0.1.0"
 }

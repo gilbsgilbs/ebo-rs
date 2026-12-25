@@ -36,4 +36,3 @@ def test_versions_match() -> None:
     manifest = json.loads(component.read_text())
     version = cargo["package"]["version"]
     assert manifest["version"] == version
-    assert f"/ebo_rs-{version}-" in manifest["requirements"][0]

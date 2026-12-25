@@ -10,41 +10,10 @@ permissions:
   contents: read
 
 jobs:
-  wheel:
+  build:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        machine: [x86_64, aarch64]
-        linux: [manylinux_2_17, musllinux_1_2]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: PyO3/maturin-action@v1.51.0
-        with:
-          target: ${{ matrix.machine }}
-          manylinux: ${{ matrix.linux }}
-          args: --release --locked --out dist
-      - uses: actions/upload-artifact@v7
-        with:
-          name: pypi-${{ matrix.machine }}-${{ matrix.linux }}
-          path: dist
-
-  source:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - run: cargo publish --locked --dry-run
-      - uses: PyO3/maturin-action@v1.51.0
-        with:
-          command: sdist
-          args: --out dist
-      - uses: actions/upload-artifact@v7
-        with:
-          name: pypi-source
-          path: dist
-
-  # HACS installs this zip. Its component takes the program from PyPI.
-  component:
-    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -52,59 +21,31 @@ jobs:
           node-version: 26
       - run: npm ci --prefix home-assistant/card
       - run: npm run build --prefix home-assistant/card
-      - working-directory: custom_components/ebo_rs
-        run: |
-          jq '.requirements = ["ebo-rs==\(.version)"]' manifest.json >released.json
-          mv released.json manifest.json
-          zip -r "$GITHUB_WORKSPACE/ebo_rs.zip" .
+      - run: rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+      - run: cargo build --release --locked --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+      - run: cp target/x86_64-unknown-linux-musl/release/ebo custom_components/ebo_rs/ebo-x86_64
+      - run: cp target/aarch64-unknown-linux-musl/release/ebo custom_components/ebo_rs/ebo-aarch64
+      - run: zip -r ../ebo_rs.zip .
+        working-directory: custom_components/ebo_rs
       - uses: actions/upload-artifact@v7
         with:
-          name: component
-          path: ebo_rs.zip
-
-  crates-io:
-    needs: [wheel, source, component]
-    if: github.ref_type == 'tag' && !github.event.repository.private
-    runs-on: ubuntu-latest
-    environment: release
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v7
-      - uses: rust-lang/crates-io-auth-action@v1
-        id: login
-      # Does nothing for a version that crates.io already has.
-      - run: cargo info "ebo-rs@${TAG#v}" --registry crates-io || cargo publish --locked
-        env:
-          TAG: ${{ github.ref_name }}
-          CARGO_REGISTRY_TOKEN: ${{ steps.login.outputs.token }}
-
-  pypi:
-    needs: [wheel, source, component]
-    if: github.ref_type == 'tag' && !github.event.repository.private
-    runs-on: ubuntu-latest
-    environment: release
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: pypi-*
-          merge-multiple: true
-          path: dist
-      - uses: pypa/gh-action-pypi-publish@v1.14.3
+          name: release
+          path: |
+            custom_components/ebo_rs.zip
+            custom_components/ebo_rs/ebo-x86_64
+            custom_components/ebo_rs/ebo-aarch64
 
   github:
-    needs: pypi
+    needs: build
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
-          merge-multiple: true
-      - run: gh release create "$TAG" --verify-tag --generate-notes ./*.zip ./*.whl ./*.tar.gz
+          name: release
+      - run: gh release create "$TAG" --verify-tag --generate-notes ebo_rs.zip ebo_rs/ebo-x86_64 ebo_rs/ebo-aarch64
         env:
           TAG: ${{ github.ref_name }}
           GH_REPO: ${{ github.repository }}

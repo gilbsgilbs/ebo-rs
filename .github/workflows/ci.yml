@@ -62,7 +62,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: docker build -f home-assistant/Dockerfile -o custom_components/ebo_rs .
-      - run: ls custom_components/ebo_rs/ebo-rs-card.js custom_components/ebo_rs/*.whl
+      - run: ls custom_components/ebo_rs/ebo-rs-card.js custom_components/ebo_rs/ebo-x86_64
 
   # HACS only accepts public repositories.
   hacs:

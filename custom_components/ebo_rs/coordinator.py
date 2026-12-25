@@ -7,6 +7,7 @@ from itertools import cycle
 import logging
 import os
 from pathlib import Path
+import platform
 import re
 from typing import TYPE_CHECKING
 
@@ -19,6 +20,8 @@ from homeassistant.util import dt as dt_util
 from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
+
+EBO = Path(__file__).parent / f"ebo-{platform.machine()}"
 
 CONF_CONFIG_FILE = "config_file"
 BATTERY = "battery"
@@ -182,7 +185,7 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
         fcntl.fcntl(sound_in, fcntl.F_SETPIPE_SZ, SOUND_BACKLOG)
         try:
             self._ebo = ebo = await asyncio.create_subprocess_exec(
-                "ebo",
+                EBO,
                 "--config",
                 self.config_entry.data[CONF_CONFIG_FILE],
                 "stream",
