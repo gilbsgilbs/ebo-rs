@@ -13,6 +13,7 @@ use ebo_rs::ebo::mavlink::{ParamValue, Status};
 use ebo_rs::quality::Level;
 use ebo_rs::robot::{Action, Command, Event, PATROL_ACTIVE, Robot};
 use ebo_rs::tutk::av::{Media, StreamStats};
+use ebo_rs::tutk::speaker::SILENCE;
 
 use crate::cli::{VideoCodec, action_parser, axis_parser, level_parser};
 use crate::video::{describe_video, stats_line, stats_summary};
@@ -153,9 +154,6 @@ fn frame_delimiter(codec: u8) -> &'static [u8] {
         _ => &[],
     }
 }
-
-/// Silence in G.711 A-law.
-const SILENCE: u8 = 0xd5;
 
 /// Sound this late is replaced by silence.
 const SOUND_LATE: Duration = Duration::from_millis(100);

@@ -10,9 +10,9 @@ use tokio::time::{Duration, Instant};
 
 use super::iotc::{CHANNEL_SPEAKER, IotcReceiver, IotcSender};
 
-/// Sound the robot plays: G.711 A-law, 8 kHz mono, so 8 bytes a millisecond.
-const BYTES_PER_MS: usize = 8;
-/// The app sends this much sound a packet.
+/// Silence in G.711 A-law.
+pub const SILENCE: u8 = 0xd5;
+/// The app sends this much sound a packet: G.711 A-law, 8 kHz mono.
 const FRAME_MILLIS: u32 = 80;
 const FRAME_LEN: usize = 640;
 
@@ -130,20 +130,27 @@ impl Speaker {
                 }
             }
             State::Open { until } => {
-                *until = now.max(*until);
-                while *until < now + LEAD && !self.sound.is_empty() {
-                    let len = self.sound.len().min(FRAME_LEN);
-                    let samples: Vec<u8> = self.sound.drain(..len).collect();
+                while *until < now + LEAD
+                    && let Some(samples) = next_frame(&mut self.sound, now >= *until + LEAD)
+                {
                     self.sender
                         .send_plain(CHANNEL_SPEAKER, &sound_packet(self.frames, &samples))
                         .await?;
                     self.frames += 1;
-                    *until += Duration::from_millis((len / BYTES_PER_MS) as u64);
+                    *until = now.max(*until) + Duration::from_millis(FRAME_MILLIS.into());
                 }
             }
         }
         Ok(None)
     }
+}
+
+/// Take a whole frame from `sound`. Silence completes it if the sound has `ended`.
+fn next_frame(sound: &mut VecDeque<u8>, ended: bool) -> Option<Vec<u8>> {
+    if ended && !sound.is_empty() {
+        sound.resize(sound.len().max(FRAME_LEN), SILENCE);
+    }
+    (sound.len() >= FRAME_LEN).then(|| sound.drain(..FRAME_LEN).collect())
 }
 
 /// The robot's own answer to a login, with the caller's `id`.
@@ -203,6 +210,17 @@ mod tests {
             "00210b00000000000000000000000000240000005becb42c00000000\
              000100010100000004000000fb071f0000000000000000000000030002000000"
         );
+    }
+
+    #[test]
+    fn frames_are_whole() {
+        let mut sound = VecDeque::from(vec![1; FRAME_LEN + 1]);
+        assert_eq!(next_frame(&mut sound, false), Some(vec![1; FRAME_LEN]));
+        assert_eq!(next_frame(&mut sound, false), None);
+        let mut last = vec![SILENCE; FRAME_LEN];
+        last[0] = 1;
+        assert_eq!(next_frame(&mut sound, true), Some(last));
+        assert_eq!(next_frame(&mut sound, true), None);
     }
 
     #[test]
