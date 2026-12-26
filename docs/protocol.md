@@ -48,9 +48,9 @@ It is public obfuscation, not encryption. All integers are little-endian.
 
 A login is two packets, `0x0000` with 570 bytes and `0x2000` with 572. Both carry
 a random id at offset 20, the identity at 24 and `SHA-256(token)` at 281. The
-robot answers with 60 bytes that start with `0x2100` and repeat the id. The start
-sequence is then `0x32a`, `0x1ff`, `0x9936`, `0x300`, preceded by `0x9930` on
-firmware that requires it.
+robot answers with 60 bytes that start with `0x2100` and repeat the id, then hold 0,
+or 3 if it refuses the login. The start sequence is then `0x32a`, `0x1ff`, `0x9936`,
+`0x300`, preceded by `0x9930` on firmware that requires it.
 
 ### Media chunks
 

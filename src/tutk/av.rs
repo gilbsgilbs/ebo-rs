@@ -768,6 +768,12 @@ async fn av_login(
             Err(_) => continue,
         };
         if payload.len() >= 2 && u16::from_le_bytes([payload[0], payload[1]]) == 0x2100 {
+            if payload.get(24).is_some_and(|&result| result != 0) {
+                sender.close().await?;
+                bail!(
+                    "the robot refused the login: pair it again, or correct `token` and `identity`"
+                );
+            }
             tracing::debug!(len = payload.len(), hex = %hex::encode(&payload), "AV login accepted");
             return Ok(());
         }
