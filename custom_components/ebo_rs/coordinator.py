@@ -29,6 +29,8 @@ PATROL = "patrol-active"
 CHARGING = "charging"
 
 RETRY_AFTER = 10
+# `ebo` can search for the robot's port for 45 seconds first.
+CONNECT_LIMIT = 60
 # The robot reports its battery every second.
 SILENCE_LIMIT = 30
 QUIT_TIMEOUT = 5
@@ -174,7 +176,7 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
             try:
                 reason = await self._run_session()
             except TimeoutError:
-                reason = f"no status for {SILENCE_LIMIT} seconds"
+                reason = "the robot sends no status"
             self.async_set_update_error(UpdateFailed(reason))
             await asyncio.sleep(RETRY_AFTER)
 
@@ -227,7 +229,7 @@ class EboCoordinator(DataUpdateCoordinator[dict[str, float]]):
     async def _read_status(self, output: asyncio.StreamReader) -> str:
         reason = "ebo stopped"
         settings = cycle(SETTINGS)
-        async with asyncio.timeout(SILENCE_LIMIT) as limit:
+        async with asyncio.timeout(CONNECT_LIMIT) as limit:
             while line := (await output.readline()).decode(errors="replace"):
                 line = line.strip()
                 _LOGGER.debug("< %s", line)
