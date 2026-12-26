@@ -177,6 +177,7 @@ fn sound_packet(number: u32, samples: &[u8]) -> Vec<u8> {
     b[16..18].copy_from_slice(&[0x03, 0x01]);
     b[18..20].copy_from_slice(sequence);
     b[20] = 1;
+    b[22] = 16;
     b[24..26].copy_from_slice(&len.to_le_bytes());
     b[28..32].copy_from_slice(&number.to_le_bytes());
     b[32..36].copy_from_slice(&(number + 1).to_le_bytes());
@@ -210,7 +211,7 @@ mod tests {
         assert_eq!(packet.len(), 36 + FRAME_LEN + 16);
         assert_eq!(
             hex::encode(&packet[..36]),
-            "0c010b00020000000000001401000000030102000100000090020000\
+            "0c010b00020000000000001401000000030102000100100090020000\
              0200000003000000"
         );
         assert_eq!(

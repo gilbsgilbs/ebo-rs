@@ -63,7 +63,7 @@ frame, bit 2 a repeated chunk, and bit 3 selects a header of 24 bytes instead of
 | 0 | 1 | Kind: `0x03` audio, `0x05` keyframe, `0x07` delta frame. A resent chunk has the next even number |
 | 2 | 2 | Sequence, shared by audio and video |
 | 4 | 2 | Chunks in the frame |
-| 6 | 2 | Index, meaningless on the last chunk |
+| 6 | 2 | Index, or on the last chunk the size of the frame trailer, 16 |
 | 20 | | Data |
 
 Before that header, byte 11 holds 20, the size of a parity group, and byte 10 the
