@@ -293,9 +293,8 @@ pub fn quality_set_payload(channel: i32, bitrate: i32) -> [u8; 12] {
 }
 
 /// How long to wait for the first video frame before re-sending the
-/// stream-start sequence, and how many times to try.
-const START_RETRY_AFTER: Duration = Duration::from_secs(3);
-const START_ATTEMPTS: u32 = 4;
+/// stream-start sequence.
+const START_RETRY_AFTER: Duration = Duration::from_secs(1);
 
 /// What an AV session produces: media, or the robot's reply to an `IOCtrl`.
 #[derive(Debug, Clone)]
@@ -399,14 +398,11 @@ pub struct AvSession {
     /// re-sent verbatim.
     start_token: Option<Vec<u8>>,
     start_sent_at: Instant,
-    start_attempts: u32,
     /// False once the client has muted the feed, so a stream-start re-send
     /// does not quietly turn the microphone back on.
     audio_wanted: bool,
     feed: VideoFeed,
     stats: StreamStats,
-    /// Set once the "no video" warning has been emitted, so it is said once.
-    reported_no_video: bool,
 }
 
 impl AvSession {
@@ -439,11 +435,9 @@ impl AvSession {
             video: VideoAssembler::default(),
             start_token: start_token.map(<[u8]>::to_vec),
             start_sent_at: Instant::now(),
-            start_attempts: 0,
             audio_wanted: true,
             feed: VideoFeed::Off,
             stats: StreamStats::default(),
-            reported_no_video: false,
         };
         // The AV library does post-login setup for ~200 ms before the app's
         // first avSendIOCtrl; the robot drops the start sequence if it arrives
@@ -465,22 +459,7 @@ impl AvSession {
         if self.feed != VideoFeed::Starting || self.start_sent_at.elapsed() < START_RETRY_AFTER {
             return Ok(());
         }
-        if self.start_attempts >= START_ATTEMPTS {
-            // Say so once. Otherwise this looks like a working session that
-            // happens to carry no picture.
-            if !self.reported_no_video {
-                self.reported_no_video = true;
-                tracing::warn!(
-                    attempts = self.start_attempts,
-                    "the robot accepted the session but sent no video"
-                );
-            }
-            return Ok(());
-        }
-        tracing::warn!(
-            attempt = self.start_attempts + 1,
-            "no video yet; re-sending the stream-start sequence"
-        );
+        tracing::warn!("no video yet; re-sending the stream-start sequence");
         self.send_start_sequence().await
     }
 
@@ -547,7 +526,6 @@ impl AvSession {
                 ..VideoAssembler::default()
             };
             self.feed = VideoFeed::Starting;
-            self.start_attempts = 0;
             self.send_start_sequence().await
         } else {
             self.feed = VideoFeed::Off;
@@ -639,7 +617,6 @@ impl AvSession {
     async fn send_start_sequence(&mut self) -> Result<()> {
         const GAP: Duration = Duration::from_millis(20);
 
-        self.start_attempts += 1;
         self.start_sent_at = Instant::now();
 
         if let Some(token) = self.start_token.clone() {
