@@ -16,6 +16,10 @@ jobs:
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uvx git-cliff@2.14.2 --latest --skip-commit "$GITHUB_SHA" --strip all --output custom_components/notes.md
       - uses: actions/setup-node@v7
         with:
           node-version: 26
@@ -31,6 +35,7 @@ jobs:
         with:
           name: release
           path: |
+            custom_components/notes.md
             custom_components/ebo_rs.zip
             custom_components/ebo_rs/ebo-x86_64
             custom_components/ebo_rs/ebo-aarch64
@@ -45,7 +50,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: release
-      - run: gh release create "$TAG" --verify-tag --generate-notes ebo_rs.zip ebo_rs/ebo-x86_64 ebo_rs/ebo-aarch64
+      - run: gh release create "$TAG" --verify-tag --notes-file notes.md ebo_rs.zip ebo_rs/ebo-x86_64 ebo_rs/ebo-aarch64
         env:
           TAG: ${{ github.ref_name }}
           GH_REPO: ${{ github.repository }}
