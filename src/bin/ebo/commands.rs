@@ -131,7 +131,7 @@ pub async fn run_one_command(
     cmd: Command,
 ) -> Result<()> {
     let playing = match &cmd {
-        Command::Say(sound) => Duration::from_millis(sound.len() as u64 / 8),
+        Command::Play(sound) => Duration::from_millis(sound.len() as u64 / 8),
         _ => Duration::ZERO,
     };
     commands.send(cmd).await.context("send command")?;

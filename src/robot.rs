@@ -79,8 +79,8 @@ pub enum Command {
     Audio(bool),
     /// Play sound on the robot's speaker: headerless G.711 A-law, 8 kHz mono.
     /// Reports one `CommandDone` once everything queued has played.
-    Say(Vec<u8>),
-    /// Play live sound, in the format of [`Command::Say`]. What is late is skipped.
+    Play(Vec<u8>),
+    /// Play live sound, in the format of [`Command::Play`]. What is late is skipped.
     Talk(Vec<u8>),
     /// Start or stop the robot's video feed. Stopping it opens a new session, as
     /// the camera stays on for the rest of this one. Reports no `CommandDone`, like
@@ -664,7 +664,7 @@ impl Robot {
                 self.av.audio(on).await?;
                 return Ok(None);
             }
-            Command::Say(sound) => {
+            Command::Play(sound) => {
                 self.speaker.queue(&sound);
                 return Ok(None);
             }

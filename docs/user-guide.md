@@ -147,8 +147,8 @@ ebo status
 # Drive
 ebo move forward --speed 0.5 --duration-ms 600
 ebo speed set 60                     # the robot's stored level, 0 to 100
-ebo volume set 40                    # how loud `say` plays, 0 to 100
-ebo say hello.alaw                   # play a sound file on the robot, see below
+ebo volume set 40                    # how loud `ebo play` is, 0 to 100
+ebo play hello.alaw                  # play a sound file on the robot, see below
 ebo move left
 ebo move stop
 
@@ -230,14 +230,14 @@ headerless G.711 A-law, 8 kHz mono, with silence where the robot sent none:
 ffplay -f alaw -ar 8000 sound.alaw
 ```
 
-`ebo say` and `--audio-in` play the same format on the robot's speaker:
+`ebo play` and `--audio-in` play the same format on the robot's speaker:
 
 ```bash
 ffmpeg -i hello.mp3 -f alaw -ar 8000 -ac 1 hello.alaw
 ```
 
 `--audio-in` plays live sound from a pipe, and skips what is more than 0.4 seconds late.
-Play files with `ebo say`.
+Play files with `ebo play`.
 
 ## Limitations
 

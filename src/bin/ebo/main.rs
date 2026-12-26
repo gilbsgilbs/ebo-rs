@@ -97,7 +97,7 @@ fn task_from(command: Cmd) -> Result<Task> {
             value: level,
         },
         Cmd::Action { action } => Task::Run(Command::Action(action)),
-        Cmd::Say { sound } => Task::Run(Command::Say(
+        Cmd::Play { sound } => Task::Run(Command::Play(
             std::fs::read(&sound).with_context(|| format!("read {}", sound.display()))?,
         )),
         Cmd::Wifi { ssid, png } => {

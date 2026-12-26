@@ -97,7 +97,7 @@ pub enum Cmd {
     },
 
     /// Play a sound file on the robot's speaker.
-    Say {
+    Play {
         /// Headerless G.711 A-law, 8 kHz mono.
         sound: PathBuf,
     },
