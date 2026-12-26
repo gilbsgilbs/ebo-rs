@@ -84,8 +84,8 @@ pub enum Cmd {
         /// Write the sound to this file, as headerless G.711 A-law, 8 kHz mono.
         #[arg(long)]
         audio_out: Option<PathBuf>,
-        /// Play this file or pipe on the robot's speaker as it is written, in the
-        /// same format.
+        /// Play the live sound written to this pipe on the robot's speaker, in the
+        /// same format. Sound more than 0.4 seconds late is skipped.
         #[arg(long)]
         audio_in: Option<PathBuf>,
         /// Do not print stream statistics to stderr.

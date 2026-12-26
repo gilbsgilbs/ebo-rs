@@ -82,7 +82,7 @@ struct StreamCommandLine {
 /// How often `ebo stream` reports throughput.
 const STATS_EVERY: Duration = Duration::from_secs(5);
 
-/// Play what is written to `path` until it ends.
+/// Play the live sound written to `path` until it ends.
 pub async fn relay_sound(path: PathBuf, commands: mpsc::Sender<Command>) {
     let relay = async {
         let mut file = tokio::fs::File::open(&path).await?;
@@ -91,7 +91,7 @@ pub async fn relay_sound(path: PathBuf, commands: mpsc::Sender<Command>) {
             let n = file.read(&mut buf).await?;
             if n == 0
                 || commands
-                    .send(Command::Say(buf[..n].to_vec()))
+                    .send(Command::Talk(buf[..n].to_vec()))
                     .await
                     .is_err()
             {

@@ -15,6 +15,9 @@ pub const SILENCE: u8 = 0xd5;
 /// The app sends this much sound a packet: G.711 A-law, 8 kHz mono.
 const FRAME_MILLIS: u32 = 80;
 const FRAME_LEN: usize = 640;
+/// How much live sound may wait, and how much is left once the oldest is skipped.
+const LIVE_LIMIT: usize = 5 * FRAME_LEN;
+const LIVE_KEPT: usize = 2 * FRAME_LEN;
 
 /// First byte of a DTLS handshake record, which the robot tries first.
 const DTLS_HANDSHAKE: u8 = 0x16;
@@ -75,6 +78,12 @@ impl Speaker {
     /// Play `sound` after what is already queued.
     pub fn queue(&mut self, sound: &[u8]) {
         self.sound.extend(sound);
+    }
+
+    /// Play live `sound`, and skip the oldest if too much waits.
+    pub fn queue_live(&mut self, sound: &[u8]) {
+        self.queue(sound);
+        skip_late(&mut self.sound);
     }
 
     #[must_use]
@@ -142,6 +151,12 @@ impl Speaker {
             }
         }
         Ok(None)
+    }
+}
+
+fn skip_late(sound: &mut VecDeque<u8>) {
+    if sound.len() > LIVE_LIMIT {
+        sound.drain(..sound.len() - LIVE_KEPT);
     }
 }
 
@@ -221,6 +236,16 @@ mod tests {
         last[0] = 1;
         assert_eq!(next_frame(&mut sound, true), Some(last));
         assert_eq!(next_frame(&mut sound, true), None);
+    }
+
+    #[test]
+    fn late_sound_is_skipped() {
+        let mut sound = VecDeque::from(vec![1; LIVE_LIMIT]);
+        skip_late(&mut sound);
+        assert_eq!(sound.len(), LIVE_LIMIT);
+        sound.extend([2; LIVE_KEPT]);
+        skip_late(&mut sound);
+        assert_eq!(sound, [2; LIVE_KEPT]);
     }
 
     #[test]

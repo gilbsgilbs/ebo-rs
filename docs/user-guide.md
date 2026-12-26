@@ -236,7 +236,8 @@ ffplay -f alaw -ar 8000 sound.alaw
 ffmpeg -i hello.mp3 -f alaw -ar 8000 -ac 1 hello.alaw
 ```
 
-`--audio-in` also takes a pipe, and plays what is written to it at once.
+`--audio-in` plays live sound from a pipe, and skips what is more than 0.4 seconds late.
+Play files with `ebo say`.
 
 ## Limitations
 
