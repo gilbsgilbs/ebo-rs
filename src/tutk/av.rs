@@ -377,8 +377,10 @@ fn unix_millis() -> u32 {
 enum VideoFeed {
     /// The client stopped it.
     Off,
-    /// The stream-start sequence is sent and no frame has arrived yet.
-    Starting,
+    /// The video was asked for at `since`, and no frame has arrived yet.
+    Starting {
+        since: Instant,
+    },
     On,
 }
 
@@ -456,7 +458,9 @@ impl AvSession {
     /// # Errors
     /// Returns an error if the IOTC packets cannot be sent.
     pub async fn resend_start_if_no_video(&mut self) -> Result<()> {
-        if self.feed != VideoFeed::Starting || self.start_sent_at.elapsed() < START_RETRY_AFTER {
+        if !matches!(self.feed, VideoFeed::Starting { .. })
+            || self.start_sent_at.elapsed() < START_RETRY_AFTER
+        {
             return Ok(());
         }
         tracing::warn!("no video yet; re-sending the stream-start sequence");
@@ -525,7 +529,9 @@ impl AvSession {
                 resyncs: self.video.resyncs,
                 ..VideoAssembler::default()
             };
-            self.feed = VideoFeed::Starting;
+            self.feed = VideoFeed::Starting {
+                since: Instant::now(),
+            };
             self.send_start_sequence().await
         } else {
             self.feed = VideoFeed::Off;
@@ -657,7 +663,8 @@ impl AvSession {
         let media = self.video.push(chunk);
         if let Some(Media::Video { data, keyframe, .. }) = &media {
             // Frames already in flight arrive after a stop.
-            if self.feed == VideoFeed::Starting {
+            if let VideoFeed::Starting { since } = self.feed {
+                tracing::info!("first picture after {:.1} s", since.elapsed().as_secs_f32());
                 self.feed = VideoFeed::On;
             }
             self.stats.video_frames += 1;
